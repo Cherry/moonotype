@@ -112,9 +112,9 @@ describe('limits', () => {
 	});
 
 	it('gets more budget from trailing spaces', () => {
-		const program = 'local x = 0 for i=1,100 do x = x + i end print(x)';
+		const program = 'local x = 0 for i=1,200 do x = x + i end print(x)';
 		expect(shaper.run(program).error).toBe(OUT_OF_FUEL);
-		expect(run(program).output).toBe('5050\n');
+		expect(run(program).output).toBe('20100\n');
 	});
 
 	it('finishes every program on the website within the budget that Chrome gives its line', async () => {
