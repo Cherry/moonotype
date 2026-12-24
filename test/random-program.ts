@@ -179,8 +179,30 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		return `for ${name} = ${range} do ${body} end`;
 	}
 
+	/** Uses an item whose index is a variable, or a sum with one, because the font has shortcuts for those. */
+	function shortIndexStatement(array: string): string {
+		const variable = pick(names);
+		const offset = pick([-1, 0, 1]);
+		const target = `${array}[${variable}${['-1', '', ' + 1'][offset + 1]!}]`;
+		const use = pick([
+			`${target} = ${bounded()}`,
+			`${target} = -${target}`,
+			`${target}, ${item(0)} = ${item(0)}, ${target}`,
+			`${item(0)}, ${target} = ${target}, ${item(0)}`,
+			`print(${target}, ${target} - 1, #${array} * ${target})`,
+		]);
+		return `${variable} = (${number(1).text}) % #${array} + ${1 - offset} ${use}`;
+	}
+
 	function arrayStatement(isInLoop: boolean): string {
 		const array = pick(arrays);
+		if (chance(0.35)) {
+			const couldCall = canCall;
+			canCall = false;
+			const text = shortIndexStatement(array);
+			canCall = couldCall;
+			return text;
+		}
 		const roll = random();
 		if (roll < 0.35) {
 			return `${item(1)} = ${bounded()}`;

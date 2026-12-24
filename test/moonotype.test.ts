@@ -110,6 +110,7 @@ describe('errors', () => {
 		['break out of a function', 'local function f() break end while true do f() end', ERRORS.syntax],
 		['recursion inside a loop', 'local function f(n) for i=1,2 do f(n) end end f(1)', ERRORS.reentry],
 		['too many arguments', 'local function f(a) end f(1, 2, 3, 4)', ERRORS.arguments],
+		['comparing a joined string', 'print("a" .. 1 == 2)', ERRORS.concat],
 		['fields', 'local t = {} t.x = 1', ERRORS.unsupported],
 		['keys in a table', 'local t = {x = 1}', ERRORS.syntax],
 		['a gap in an array', 'local t = {1} t[3] = 1', ERRORS.gap],

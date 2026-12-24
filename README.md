@@ -6,7 +6,7 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (215 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (221 KiB).
 
 ## Using it
 
@@ -68,9 +68,9 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 | squares of 1 to 5 | 30 | 30 or less | 8 |
 | FizzBuzz to 15 | 135 | 135 or less | 35 |
 | Fibonacci below 1,000 | 62 | 62 or less | 49 |
-| primes up to 20 | 105 | 105 or less | 120 |
+| primes up to 20 | 105 | 105 or less | 119 |
 | factorial of 10, recursive | 81 | 81 or less | 86 |
-| sorting 5 numbers | 147 | 147 or less | 91 |
+| sorting 5 numbers | 147 | 147 or less | 78 |
 | Collatz steps from 27 (111 of them) | 86 | 124 | 188 |
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
@@ -93,6 +93,8 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division.
 
 Distance is what costs the most, so most of the design is about keeping memory, tokens and the program counter close together.
+
+HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. The lookup that fetches the next token has about 2,000 rules, so the common tokens come first.
 
 | File | What it does |
 | --- | --- |
