@@ -1,0 +1,9 @@
+# script-src falls back to 'none', so the page keeps its promise of having no JavaScript
+/*
+  Content-Security-Policy: default-src 'none'; font-src 'self'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# Preview and version URLs, which put a name before the Worker's
+https://:preview-moonotype.:subdomain.workers.dev/*
+  X-Robots-Tag: noindex

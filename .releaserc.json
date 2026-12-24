@@ -1,0 +1,26 @@
+{
+	"branches": [
+		"main"
+	],
+	"plugins": [
+		[
+			"@semantic-release/commit-analyzer",
+			{
+				"releaseRules": [
+					{ "scope": "site", "release": false }
+				]
+			}
+		],
+		"@semantic-release/release-notes-generator",
+		[
+			"@semantic-release/github",
+			{
+				"assets": [
+					"dist/moonotype.woff2",
+					"dist/moonotype.ttf",
+					"dist/OFL.txt"
+				]
+			}
+		]
+	]
+}

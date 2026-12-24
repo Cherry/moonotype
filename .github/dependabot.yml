@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    # Matches min-release-age in .npmrc
+    cooldown:
+      default-days: 7
+    ignore:
+      # typescript-eslint and @nodecraft/eslint-config don't support TypeScript 7 yet
+      - dependency-name: typescript
+        versions: ['>=7']
+  # Keeps the actions and their pins in .github/workflows/actions.lock current
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
