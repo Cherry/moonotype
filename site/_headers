@@ -4,6 +4,10 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
 
+# The build puts a hash of the font in this name
+/moonotype.*.woff2
+  Cache-Control: public, max-age=31536000, immutable
+
 # Preview and version URLs, which put a name before the Worker's
 https://:preview-moonotype.:subdomain.workers.dev/*
   X-Robots-Tag: noindex

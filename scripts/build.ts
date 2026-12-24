@@ -1,4 +1,5 @@
 /** Builds the font and the website into dist/: node scripts/build.ts */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -16,5 +17,18 @@ fs.rmSync(dist, { recursive: true, force: true });
 fs.cpSync(path.join(root, 'site'), dist, { recursive: true });
 fs.writeFileSync(path.join(dist, 'moonotype.ttf'), bytes);
 fs.writeFileSync(path.join(dist, 'moonotype.woff2'), compressed);
+
+// The page uses a copy with a name that changes with the font, so that no cache can pair it with an older one.
+const hash = createHash('sha256').update(compressed).digest('hex')
+	.slice(0, 10);
+const hashedName = `moonotype.${hash}.woff2`;
+fs.writeFileSync(path.join(dist, hashedName), compressed);
+const pageFile = path.join(dist, 'index.html');
+const page = fs.readFileSync(pageFile, 'utf8');
+const hashedPage = page.replaceAll(/(?<=["(])moonotype\.woff2/g, () => hashedName);
+if (hashedPage === page) {
+	throw new Error('site/index.html does not use moonotype.woff2');
+}
+fs.writeFileSync(pageFile, hashedPage);
 
 console.log({ ...stats, 'ttf KiB': Math.round(bytes.length / 1024), 'woff2 KiB': Math.round(compressed.length / 1024) });
