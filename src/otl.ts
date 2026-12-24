@@ -1,0 +1,632 @@
+/** Serializes the OpenType layout tables (GSUB, GPOS, GDEF) from a small in-memory model of lookups. */
+
+export type GlyphSet = readonly number[];
+
+export interface Rule {
+	/** Glyphs before the match, nearest first. */
+	back?: GlyphSet[];
+	input: GlyphSet[];
+	ahead?: GlyphSet[];
+	/** Lookups to run at positions of `input`, in order. */
+	actions: [position: number, lookup: Lookup][];
+}
+
+export type Substitution = Map<number, number[]>;
+
+export interface Lookup {
+	name: string;
+	/** Glyph replacements. A lookup has these, `join`, `rules` or `backwards`. */
+	replace?: Substitution;
+	/** Runs of neighbouring glyphs that turn into one. The longest run wins. */
+	join?: [run: number[], result: number][];
+	rules?: Rule[];
+	/** One-for-one replacements of glyphs that come right before one of `ahead`, made from the end of the line backwards. */
+	backwards?: { replace: Map<number, number>; ahead: GlyphSet; };
+	/** When set, the lookup sees only these mark glyphs and skips everything else. */
+	filter?: GlyphSet;
+	/** Whether a lookup with a filter also sees every glyph that is not a mark. */
+	seesText?: boolean;
+}
+
+const IGNORE_BASES = 0x00_02;
+const USE_MARK_FILTERING_SET = 0x00_10;
+/** Class-based rules are quick to reject, but past this many per original rule separate subtables are quicker. */
+const MAX_CLASS_EXPANSION = 8;
+
+export class Bytes {
+	private data = new Uint8Array(256);
+	length = 0;
+
+	private reserve(count: number): void {
+		if (this.length + count > this.data.length) {
+			const grown = new Uint8Array(Math.max(this.data.length * 2, this.length + count));
+			grown.set(this.data);
+			this.data = grown;
+		}
+	}
+
+	u8(value: number): this {
+		this.reserve(1);
+		this.data[this.length++] = value;
+		return this;
+	}
+
+	u16(value: number): this {
+		if (value < 0 || value > 0xFF_FF) {
+			throw new RangeError(`${value} does not fit in 16 bits`);
+		}
+		return this.u8(value >> 8).u8(value & 0xFF);
+	}
+
+	i16(value: number): this {
+		return this.u16(value & 0xFF_FF);
+	}
+
+	u32(value: number): this {
+		return this.u16(value >>> 16).u16(value & 0xFF_FF);
+	}
+
+	tag(value: string): this {
+		for (const char of value) {
+			this.u8(char.codePointAt(0)!);
+		}
+		return this;
+	}
+
+	append(bytes: Uint8Array): this {
+		this.reserve(bytes.length);
+		this.data.set(bytes, this.length);
+		this.length += bytes.length;
+		return this;
+	}
+
+	setU16(position: number, value: number): void {
+		if (value < 0 || value > 0xFF_FF) {
+			throw new RangeError(`offset ${value} does not fit in 16 bits`);
+		}
+		this.data[position] = value >> 8;
+		this.data[position + 1] = value & 0xFF;
+	}
+
+	setU32(position: number, value: number): void {
+		this.setU16(position, value >>> 16);
+		this.setU16(position + 2, value & 0xFF_FF);
+	}
+
+	done(): Uint8Array {
+		return this.data.slice(0, this.length);
+	}
+}
+
+function contentKey(bytes: Uint8Array): string {
+	return Buffer.from(bytes).toString('latin1');
+}
+
+/** A table whose 16-bit offsets point at child tables placed after it. Identical children are stored once. */
+class Table {
+	private children: { position: number; child: Uint8Array; }[] = [];
+	readonly bytes = new Bytes();
+
+	offset(child: Uint8Array): this {
+		this.children.push({ position: this.bytes.length, child });
+		this.bytes.u16(0);
+		return this;
+	}
+
+	done(): Uint8Array {
+		const placed = new Map<string, number>();
+		for (const { position, child } of this.children) {
+			const key = contentKey(child);
+			let at = placed.get(key);
+			if (at === undefined) {
+				at = this.bytes.length;
+				placed.set(key, at);
+				this.bytes.append(child);
+			}
+			this.bytes.setU16(position, at);
+		}
+		return this.bytes.done();
+	}
+}
+
+function sorted(set: Iterable<number>): number[] {
+	return [...new Set(set)].toSorted((first, second) => first - second);
+}
+
+export function coverage(set: Iterable<number>): Uint8Array {
+	const glyphs = sorted(set);
+	const ranges: [first: number, last: number, index: number][] = [];
+	for (const [index, glyph] of glyphs.entries()) {
+		const last = ranges.at(-1);
+		if (last && last[1] === glyph - 1) {
+			last[1] = glyph;
+		} else {
+			ranges.push([glyph, glyph, index]);
+		}
+	}
+	const bytes = new Bytes();
+	if (ranges.length * 3 < glyphs.length) {
+		bytes.u16(2).u16(ranges.length);
+		for (const [first, last, index] of ranges) {
+			bytes.u16(first).u16(last).u16(index);
+		}
+	} else {
+		bytes.u16(1).u16(glyphs.length);
+		for (const glyph of glyphs) {
+			bytes.u16(glyph);
+		}
+	}
+	return bytes.done();
+}
+
+export function classDef(classes: Map<number, number>): Uint8Array {
+	const ranges: [first: number, last: number, value: number][] = [];
+	for (const glyph of sorted(classes.keys())) {
+		const value = classes.get(glyph)!;
+		const last = ranges.at(-1);
+		if (last && last[1] === glyph - 1 && last[2] === value) {
+			last[1] = glyph;
+		} else {
+			ranges.push([glyph, glyph, value]);
+		}
+	}
+	const bytes = new Bytes().u16(2).u16(ranges.length);
+	for (const [first, last, value] of ranges) {
+		bytes.u16(first).u16(last).u16(value);
+	}
+	return bytes.done();
+}
+
+type IndexOf = (lookup: Lookup) => number;
+
+function writeActions(bytes: Bytes, rule: Rule, indexOf: IndexOf): void {
+	for (const [position, lookup] of rule.actions) {
+		bytes.u16(position).u16(indexOf(lookup));
+	}
+}
+
+function replacementSubtable(map: Substitution): { type: number; subtable: Uint8Array; } {
+	const glyphs = sorted(map.keys());
+	const isSingle = glyphs.every(glyph => map.get(glyph)!.length === 1);
+	const table = new Table();
+	table.bytes.u16(isSingle ? 2 : 1);
+	table.offset(coverage(glyphs)).bytes.u16(glyphs.length);
+	for (const glyph of glyphs) {
+		const sequence = map.get(glyph)!;
+		if (isSingle) {
+			table.bytes.u16(sequence[0]!);
+		} else {
+			const bytes = new Bytes().u16(sequence.length);
+			for (const item of sequence) {
+				bytes.u16(item);
+			}
+			table.offset(bytes.done());
+		}
+	}
+	return { type: isSingle ? 1 : 2, subtable: table.done() };
+}
+
+function joinSubtable(join: NonNullable<Lookup['join']>): Uint8Array {
+	const byFirst = Map.groupBy(join, ([run]) => run[0]!);
+	const glyphs = sorted(byFirst.keys());
+	const table = new Table();
+	table.bytes.u16(1);
+	table.offset(coverage(glyphs)).bytes.u16(glyphs.length);
+	for (const glyph of glyphs) {
+		const runs = byFirst.get(glyph)!.toSorted(([first], [second]) => second.length - first.length);
+		const set = new Table();
+		set.bytes.u16(runs.length);
+		for (const [run, result] of runs) {
+			const bytes = new Bytes().u16(result).u16(run.length);
+			for (const part of run.slice(1)) {
+				bytes.u16(part);
+			}
+			set.offset(bytes.done());
+		}
+		table.offset(set.done());
+	}
+	return table.done();
+}
+
+function backwardsSubtable({ replace, ahead }: NonNullable<Lookup['backwards']>): Uint8Array {
+	const glyphs = sorted(replace.keys());
+	const table = new Table();
+	table.bytes.u16(1);
+	table.offset(coverage(glyphs)).bytes.u16(0).u16(1);
+	table.offset(coverage(ahead)).bytes.u16(glyphs.length);
+	for (const glyph of glyphs) {
+		table.bytes.u16(replace.get(glyph)!);
+	}
+	return table.done();
+}
+
+function chainSubtable(rule: Rule, indexOf: IndexOf): Uint8Array {
+	const table = new Table();
+	table.bytes.u16(3);
+	for (const sets of [rule.back ?? [], rule.input, rule.ahead ?? []]) {
+		table.bytes.u16(sets.length);
+		for (const set of sets) {
+			table.offset(coverage(set));
+		}
+	}
+	table.bytes.u16(rule.actions.length);
+	writeActions(table.bytes, rule, indexOf);
+	return table.done();
+}
+
+function contextSubtable(rule: Rule, indexOf: IndexOf): Uint8Array {
+	const table = new Table();
+	table.bytes.u16(3).u16(rule.input.length).u16(rule.actions.length);
+	for (const set of rule.input) {
+		table.offset(coverage(set));
+	}
+	writeActions(table.bytes, rule, indexOf);
+	return table.done();
+}
+
+/**
+ * Packs many rules into one class-based subtable. Overlapping glyph sets are split into disjoint classes first, so a
+ * rule becomes one entry per combination. Returns undefined when that expansion is too big to be worth it.
+ */
+function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf): Uint8Array | undefined {
+	const sequenceOf = (rule: Rule): GlyphSet[] => [...rule.input, ...(rule.ahead ?? [])];
+	const sets = [...new Set(rules.flatMap(rule => sequenceOf(rule)))];
+	const signatures = new Map<number, number[]>();
+	for (const [index, set] of sets.entries()) {
+		for (const glyph of new Set(set)) {
+			const signature = signatures.get(glyph) ?? [];
+			signature.push(index);
+			signatures.set(glyph, signature);
+		}
+	}
+	const classIds = new Map<string, number>();
+	const classes = new Map<number, number>();
+	for (const [glyph, signature] of signatures) {
+		const key = signature.join(',');
+		if (!classIds.has(key)) {
+			classIds.set(key, classIds.size + 1);
+		}
+		classes.set(glyph, classIds.get(key)!);
+	}
+	const classesOf = new Map(sets.map(set => [set, sorted(set.map(glyph => classes.get(glyph)!))]));
+
+	let total = 0;
+	for (const rule of rules) {
+		total += sequenceOf(rule).reduce((product, set) => product * classesOf.get(set)!.length, 1);
+	}
+	if (total > MAX_CLASS_EXPANSION * rules.length) {
+		return undefined;
+	}
+
+	const byFirst = new Map<number, Uint8Array[]>();
+	for (const rule of rules) {
+		let combinations: number[][] = [[]];
+		for (const set of sequenceOf(rule)) {
+			combinations = combinations.flatMap(prefix => classesOf.get(set)!.map(id => [...prefix, id]));
+		}
+		for (const [first, ...rest] of combinations) {
+			const bytes = new Bytes();
+			const writeClasses = (ids: number[]): void => {
+				for (const id of ids) {
+					bytes.u16(id);
+				}
+			};
+			if (isChained) {
+				const inputEnd = rule.input.length - 1;
+				bytes.u16(0).u16(rule.input.length);
+				writeClasses(rest.slice(0, inputEnd));
+				bytes.u16(rest.length - inputEnd);
+				writeClasses(rest.slice(inputEnd));
+				bytes.u16(rule.actions.length);
+			} else {
+				bytes.u16(rule.input.length).u16(rule.actions.length);
+				writeClasses(rest);
+			}
+			writeActions(bytes, rule, indexOf);
+			const entries = byFirst.get(first!) ?? [];
+			entries.push(bytes.done());
+			byFirst.set(first!, entries);
+		}
+	}
+
+	try {
+		const table = new Table();
+		table.bytes.u16(2);
+		table.offset(coverage(rules.flatMap(rule => rule.input[0]!)));
+		const classBytes = classDef(classes);
+		table.offset(classBytes);
+		if (isChained) {
+			table.offset(classBytes).offset(classBytes);
+		}
+		table.bytes.u16(classIds.size + 1);
+		for (let id = 0; id <= classIds.size; id++) {
+			const entries = byFirst.get(id);
+			if (!entries) {
+				table.bytes.u16(0);
+				continue;
+			}
+			const ruleSet = new Table();
+			ruleSet.bytes.u16(entries.length);
+			for (const entry of entries) {
+				ruleSet.offset(entry);
+			}
+			table.offset(ruleSet.done());
+		}
+		return table.done();
+	} catch (error) {
+		if (error instanceof RangeError) {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
+interface Encoded {
+	type: number;
+	subtables: Uint8Array[];
+}
+
+/**
+ * Matches glyphs after the last one a rule changes as lookahead instead of input. The result is the same, but HarfBuzz
+ * moves to the end of the input after a match, and that movement is what programs spend most of their budget on.
+ */
+function readAhead(rule: Rule): Rule {
+	const used = Math.max(0, ...rule.actions.map(([position]) => position)) + 1;
+	return { ...rule, input: rule.input.slice(0, used), ahead: [...rule.input.slice(used), ...(rule.ahead ?? [])] };
+}
+
+function encodeRules(rules: Rule[], indexOf: IndexOf): Encoded {
+	const isChained = rules.some(rule => rule.back?.length || rule.ahead?.length);
+	const single = isChained ? chainSubtable : contextSubtable;
+	const pack = (part: Rule[]): Uint8Array[] => {
+		if (part.length === 1) {
+			return [single(part[0]!, indexOf)];
+		}
+		const packed = part.some(rule => rule.back?.length) ? undefined : classSubtable(part, isChained, indexOf);
+		if (packed) {
+			return [packed];
+		}
+		// one broad rule can keep a whole list from packing, so pack the parts of the list that can be
+		const middle = Math.ceil(part.length / 2);
+		return [...pack(part.slice(0, middle)), ...pack(part.slice(middle))];
+	};
+	return { type: isChained ? 6 : 5, subtables: pack(rules) };
+}
+
+interface FeatureLookups {
+	tag: string;
+	lookups: number[];
+}
+
+function layoutTable(features: FeatureLookups[], lookupList: Uint8Array): Uint8Array {
+	const language = new Bytes().u16(0).u16(0xFF_FF)
+		.u16(features.length);
+	for (const index of features.keys()) {
+		language.u16(index);
+	}
+	const script = new Table();
+	script.offset(language.done()).bytes.u16(0);
+	const scriptBytes = script.done();
+	const scriptList = new Table();
+	scriptList.bytes.u16(2);
+	for (const tag of ['DFLT', 'latn']) {
+		scriptList.bytes.tag(tag);
+		scriptList.offset(scriptBytes);
+	}
+	const featureList = new Table();
+	featureList.bytes.u16(features.length);
+	for (const { tag, lookups } of features) {
+		const feature = new Bytes().u16(0).u16(lookups.length);
+		for (const index of lookups) {
+			feature.u16(index);
+		}
+		featureList.bytes.tag(tag);
+		featureList.offset(feature.done());
+	}
+	const scripts = scriptList.done();
+	const featureBytes = featureList.done();
+	const header = 10;
+	return new Bytes()
+		.u32(0x00_01_00_00)
+		.u16(header)
+		.u16(header + scripts.length)
+		.u16(header + scripts.length + featureBytes.length)
+		.append(scripts)
+		.append(featureBytes)
+		.append(lookupList)
+		.done();
+}
+
+export interface LayoutStats {
+	lookups: number;
+	subtables: number;
+	filters: number;
+	/** How much of the 64 KiB that lookup headers must fit in is used. */
+	headerBytes: number;
+}
+
+/** Everything reachable from the top-level lookups, which come first and keep their order. */
+function reachable(topLevel: Lookup[]): Map<Lookup, number> {
+	const lookups = [...topLevel];
+	const indexes = new Map(lookups.map((lookup, index) => [lookup, index]));
+	// lookups grows while it is walked
+	for (let at = 0; at < lookups.length; at++) {
+		for (const [, called] of lookups[at]!.rules?.flatMap(rule => rule.actions) ?? []) {
+			if (indexes.has(called)) {
+				continue;
+			}
+
+			indexes.set(called, lookups.length);
+			lookups.push(called);
+		}
+	}
+	return indexes;
+}
+
+/** Marks are the machine, and bases are what gets drawn. */
+function lookupFlag({ filter, seesText }: Lookup): number {
+	if (!filter) {
+		return 0;
+	}
+	return seesText ? USE_MARK_FILTERING_SET : USE_MARK_FILTERING_SET | IGNORE_BASES;
+}
+
+/** Builds GSUB from the lookups that run in order on every line, plus whatever they call. */
+export function buildGsub(topLevel: Lookup[], feature: string): { gsub: Uint8Array; markSets: GlyphSet[]; stats: LayoutStats; lookupNames: string[]; } {
+	const indexes = reachable(topLevel);
+	const indexOf: IndexOf = lookup => indexes.get(lookup)!;
+
+	const markSets: GlyphSet[] = [];
+	const markSetIds = new Map<string, number>();
+	const encodedRules = new Map<Rule[], Encoded>();
+	const subtableIds = new Map<string, number>();
+	const subtables: { type: number; bytes: Uint8Array; }[] = [];
+
+	function encode(lookup: Lookup): Encoded {
+		if (lookup.replace) {
+			const { type, subtable } = replacementSubtable(lookup.replace);
+			return { type, subtables: [subtable] };
+		}
+		if (lookup.join) {
+			return { type: 4, subtables: [joinSubtable(lookup.join)] };
+		}
+		if (lookup.backwards) {
+			return { type: 8, subtables: [backwardsSubtable(lookup.backwards)] };
+		}
+		if (!lookup.rules?.length) {
+			throw new Error(`lookup ${lookup.name} has no rules`);
+		}
+		// lookups that differ only in their filter share one rules array, and so one copy of the subtables
+		let shared = encodedRules.get(lookup.rules);
+		if (!shared) {
+			// a lookup without a filter is part of the lexer, where the end of a match decides what is lexed next
+			shared = encodeRules(lookup.filter ? lookup.rules.map(rule => readAhead(rule)) : lookup.rules, indexOf);
+			encodedRules.set(lookup.rules, shared);
+		}
+		return shared;
+	}
+
+	function subtableId(type: number, bytes: Uint8Array): number {
+		const key = `${type}:${contentKey(bytes)}`;
+		let id = subtableIds.get(key);
+		if (id === undefined) {
+			id = subtables.length;
+			subtableIds.set(key, id);
+			subtables.push({ type, bytes });
+		}
+		return id;
+	}
+
+	function markSetId(filter: GlyphSet): number {
+		const glyphs = sorted(filter);
+		const key = glyphs.join(',');
+		let id = markSetIds.get(key);
+		if (id === undefined) {
+			id = markSets.length;
+			markSetIds.set(key, id);
+			markSets.push(glyphs);
+		}
+		return id;
+	}
+
+	const headers = indexes.keys().map((lookup) => {
+		const { type, subtables: parts } = encode(lookup);
+		const ids = parts.map(bytes => subtableId(type, bytes));
+		const markSet = lookup.filter ? markSetId(lookup.filter) : undefined;
+		return { ids, markSet, flag: lookupFlag(lookup), size: 6 + (2 * ids.length) + (markSet === undefined ? 0 : 2) };
+	}).toArray();
+
+	const list = new Bytes().u16(headers.length);
+	let headerBytes = 2 + (2 * headers.length);
+	for (const { size } of headers) {
+		list.u16(headerBytes);
+		headerBytes += size;
+	}
+	const extensionAt = (id: number): number => headerBytes + (8 * id);
+	for (const { ids, markSet, flag } of headers) {
+		const start = list.length;
+		list.u16(7).u16(flag).u16(ids.length);
+		for (const id of ids) {
+			list.u16(extensionAt(id) - start);
+		}
+		if (markSet !== undefined) {
+			list.u16(markSet);
+		}
+	}
+	let dataAt = extensionAt(subtables.length);
+	for (const [id, { type, bytes }] of subtables.entries()) {
+		list.u16(1).u16(type).u32(dataAt - extensionAt(id));
+		dataAt += bytes.length;
+	}
+	for (const { bytes } of subtables) {
+		list.append(bytes);
+	}
+
+	return {
+		gsub: layoutTable([{ tag: feature, lookups: topLevel.keys().toArray() }], list.done()),
+		markSets,
+		lookupNames: indexes.keys().map(lookup => lookup.name).toArray(),
+		stats: { lookups: headers.length, subtables: subtables.length, filters: markSets.length, headerBytes },
+	};
+}
+
+export function buildGdef(classes: Map<number, number>, markSets: GlyphSet[]): Uint8Array {
+	const glyphClasses = classDef(classes);
+	const header = 14;
+	const sets = new Bytes().u16(1).u16(markSets.length);
+	sets.append(new Uint8Array(4 * markSets.length));
+	for (const [index, set] of markSets.entries()) {
+		sets.setU32(4 + (4 * index), sets.length);
+		sets.append(coverage(set));
+	}
+	return new Bytes()
+		.u16(1).u16(2)
+		.u16(header)
+		.u16(0)
+		.u16(0)
+		.u16(0)
+		.u16(header + glyphClasses.length)
+		.append(glyphClasses)
+		.append(sets.done())
+		.done();
+}
+
+/** Where a glyph puts the origin of the glyph after it. */
+export type Exit = [x: number, y: number];
+
+/**
+ * Positions output text. `advances` overrides glyph advances, which can be negative, and each glyph in `exits` hangs
+ * the next one off its exit point. That is how a newline moves everything after it down.
+ */
+export function buildGpos(advances: Map<number, number>, exits: Map<number, Exit>): Uint8Array {
+	const glyphs = sorted(advances.keys());
+	const single = new Table();
+	single.bytes.u16(2);
+	single.offset(coverage(glyphs)).bytes.u16(0x00_04).u16(glyphs.length);
+	for (const glyph of glyphs) {
+		single.bytes.i16(advances.get(glyph)!);
+	}
+
+	const joined = sorted(exits.keys());
+	const cursive = new Table();
+	cursive.bytes.u16(1);
+	cursive.offset(coverage(joined)).bytes.u16(joined.length);
+	const entry = new Bytes().u16(1).i16(0)
+		.i16(0)
+		.done();
+	for (const glyph of joined) {
+		const [x, y] = exits.get(glyph)!;
+		cursive.offset(entry).offset(new Bytes().u16(1).i16(x)
+			.i16(y)
+			.done());
+	}
+
+	const list = new Table();
+	list.bytes.u16(2);
+	for (const { type, subtable } of [{ type: 1, subtable: single.done() }, { type: 3, subtable: cursive.done() }]) {
+		const lookup = new Table();
+		lookup.bytes.u16(type).u16(0).u16(1);
+		list.offset(lookup.offset(subtable).done());
+	}
+	return layoutTable([{ tag: 'curs', lookups: [0, 1] }], list.done());
+}

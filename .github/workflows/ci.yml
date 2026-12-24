@@ -1,0 +1,103 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only by default, the release job opts into more below
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its earlier run; runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Lint
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --run lint
+      - run: node --run check-types
+      # Fails when .github/workflows/actions.lock is missing a dependency or a locked commit is rejected
+      - name: Verify actions lockfile
+        run: |
+          gh extension install github/gh-actions-lock --pin v0.5.1
+          gh actions-lock --verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Test
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          # the oldest Node that package.json supports
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Website
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --run build
+      - run: npx wrangler deploy --dry-run
+
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Release
+    needs: [lint, test, site]
+    # Never on pull requests or forks, only pushes to main of this repo
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Cherry/moonotype'
+    environment: release
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write # tags and GitHub releases
+      issues: write # semantic-release comments on released issues
+      pull-requests: write # and on released pull requests
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # semantic-release reads the full history and tags to work out the next version
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          # semantic-release 26 requires Node 26.13+
+          node-version: 26
+      # No npm cache here, so nothing an earlier run left behind ends up in a release
+      - run: npm ci
+      - run: node --run build
+      - run: npx semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

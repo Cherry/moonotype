@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moonotype Reference Manual</title>
+<meta name="description" content="Moonotype is a font that runs Lua. Type a program and the font draws its output underneath, with no JavaScript.">
+<link rel="icon" href="favicon.svg">
+<link rel="preload" href="moonotype.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face {
+	font-family: Moonotype;
+	src: url(moonotype.woff2) format("woff2");
+}
+/* in the font's order: strings, comments, output, errors, keywords */
+@font-palette-values --manual {
+	font-family: Moonotype;
+	override-colors: 0 #8a2b00, 1 #5a6070, 2 #000080, 3 #b3001b, 4 #6b2fa0;
+}
+:root {
+	color-scheme: light;
+	--navy: #000080;
+	--panel: #f2f3f8;
+	--panel-rule: #d5d8e6;
+	--rule: #b9bdd0;
+}
+body {
+	margin: 0;
+	padding: 2.5rem clamp(0px, 3vw, 1.5rem);
+	background: #dfe2ea;
+	color: #16181f;
+	font: .9375rem/1.6 Verdana, Geneva, "DejaVu Sans", sans-serif;
+}
+.sheet {
+	box-sizing: border-box;
+	max-width: 60rem;
+	margin: 0 auto;
+	padding: 2.75rem clamp(1.125rem, 5vw, 3.75rem) 3.5rem;
+	border-radius: 6px;
+	background: #fff;
+}
+header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 1.25rem 1.75rem;
+	padding-bottom: 1.5rem;
+	border-bottom: 1px solid var(--rule);
+}
+header > div {
+	flex: 1 1 320px;
+}
+h1, h2, h3 {
+	color: var(--navy);
+	font-weight: 400;
+}
+h1 {
+	margin: 0;
+	font-size: clamp(1.625rem, 5vw, 2.125rem);
+	line-height: 1.2;
+}
+h2 {
+	margin: 2.75rem 0 .75rem;
+	font-size: 1.5rem;
+}
+h3 {
+	margin: 1.75rem 0 .375rem;
+	font-size: 1.0625rem;
+	font-weight: 700;
+}
+p, ul {
+	max-width: 72ch;
+	margin: 0 0 .75rem;
+}
+header p {
+	margin: .375rem 0 0;
+}
+ul {
+	padding-left: 1.375rem;
+}
+li {
+	margin-bottom: .375rem;
+}
+a {
+	color: #0000b8;
+}
+a:hover {
+	color: #b3001b;
+}
+nav {
+	display: flex;
+	flex-wrap: wrap;
+	gap: .25rem 1.375rem;
+	padding: .875rem 0;
+	border-bottom: 1px solid var(--rule);
+}
+nav a {
+	padding: .5rem 0;
+}
+code, pre {
+	font-family: ui-monospace, Consolas, monospace;
+}
+code {
+	font-size: .93em;
+}
+pre {
+	box-sizing: border-box;
+	margin: 0 0 1rem;
+	padding: .75rem 1rem;
+	overflow: auto hidden;
+	scrollbar-color: #9aa0c4 transparent;
+	scrollbar-width: thin;
+	border: 1px solid var(--panel-rule);
+	background: var(--panel);
+	font-size: .875rem;
+	line-height: 1.5;
+}
+/* one line is one program; its output takes no space in the layout, so --rows makes room */
+.program {
+	height: calc(1.32em * var(--rows) + 2.25rem);
+	font: 1rem/1.32 Moonotype;
+	font-feature-settings: "calt", "curs";
+	font-palette: --manual;
+	letter-spacing: 0;
+	white-space: pre;
+}
+:focus-visible {
+	outline: 2px solid var(--navy);
+	outline-offset: 2px;
+}
+.download {
+	font-weight: 700;
+}
+footer {
+	margin-top: 3rem;
+	padding-top: .875rem;
+	border-top: 1px solid var(--rule);
+	color: #50566a;
+	font-size: .8125rem;
+}
+</style>
+</head>
+<body>
+<div class="sheet">
+<header>
+<svg width="92" height="92" viewBox="0 0 92 92" aria-hidden="true"><path d="M6 22h80M6 70h80" stroke="#9aa0c4" stroke-dasharray="3 3"/><path d="M56 23a24 24 0 1 0 14 38a20 20 0 0 1-14-38z" fill="#000080"/></svg>
+<div>
+<h1>Moonotype Reference Manual</h1>
+<p>A font that runs Lua.</p>
+</div>
+</header>
+<nav aria-label="Contents">
+<a href="#introduction">introduction</a>
+<a href="#applications">applications</a>
+<a href="#language">the language</a>
+<a href="#incompatibilities">incompatibilities</a>
+<a href="#installation">installation</a>
+<a href="https://github.com/Cherry/moonotype">source</a>
+</nav>
+<main>
+<h2 id="introduction">1 &ndash; Introduction</h2>
+<p>Moonotype is a font. Type a line of Lua in it and the font draws the output underneath. The interpreter is made of glyph substitution rules, the kind that normally turn <code>fi</code> into a ligature, and it runs while the browser lays out the text. This page has no JavaScript.</p>
+<p>Every program on this page is text. Click one and change it.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Hello, a program you can edit" style="--rows: 2">print("Moonotype")</pre>
+
+<h2 id="applications">2 &ndash; Applications</h2>
+
+<h3>2.1 &ndash; Phase of the moon</h3>
+<p>Fonts have no clock, so type the date yourself.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Phase of the moon, a program you can edit" style="--rows: 3">local y, m, d = 2026, 12, 24 local function days(y, m, d) return 367*y - 7*(y + (m+9)//12)//4 + 275*m//9 + d end local a = (days(y, m, d) - days(2000, 1, 6)) * 1000 % 29531 // 1000 print("day " .. a .. " of 29") if a &lt; 2 then print("new moon") elseif a &lt; 14 then print("waxing") elseif a &lt; 16 then print("full moon") else print("waning") end                                                                                                           </pre>
+
+<h3>2.2 &ndash; Splitting the bill</h3>
+<p>Rounds up. The waiter was very patient.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Splitting the bill, a program you can edit" style="--rows: 2">local bill, tip, people = 84, 20, 3 local total = bill * (100 + tip) // 100 print("each pays $" .. (total + people - 1) // people)                              </pre>
+
+<h3>2.3 &ndash; Release management</h3>
+<p>Tells you whether to deploy today.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Release management, a program you can edit" style="--rows: 2">local d, m, y = 24, 12, 2026 if m &lt; 3 then m = m + 12 y = y - 1 end if (d + 13*(m+1)//5 + y + y//4 - y//100 + y//400) % 7 == 6 then print("It is Friday. Do not deploy.") else print("Not a Friday. Deploy away.") end</pre>
+
+<h3>2.4 &ndash; Procurement</h3>
+<p>One 18 inch pizza or two 12 inch pizzas.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Procurement, a program you can edit" style="--rows: 2">local function area(r) return 355 * r * r // 113 end if area(9) > 2 * area(6) then print("get the 18 inch") else print("get two 12 inch") end</pre>
+
+<h3>2.5 &ndash; Project estimates</h3>
+<p>Takes the number of days the developer said.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Project estimates, a program you can edit" style="--rows: 2">local function estimate(days) return days * 3 + 2 end print("done in " .. estimate(2) .. " days")</pre>
+
+<h3>2.6 &ndash; Technical interviews</h3>
+<p>The candidate may use any font.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Technical interviews, a program you can edit" style="--rows: 16">for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end</pre>
+
+<h2 id="language">3 &ndash; The Language</h2>
+<p>A small part of Lua: integers, strings, booleans and nil; arithmetic, comparisons and logic; local, if, while, for, do, break, print and comments; and functions with up to three arguments, which can call themselves.</p>
+<p>There are no tables, floats, closures or modules. Errors are reported in the usual way:</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="An error, a program you can edit" style="--rows: 3">print("so far so good") launch()</pre>
+
+<h2 id="incompatibilities">4 &ndash; Incompatibilities with Real Lua</h2>
+<ul>
+<li>A program is one line long.</li>
+<li>Numbers stop at 10 digits.</li>
+<li>Recursion stops after about 10 calls.</li>
+<li>Programs run on fuel, and fuel is spaces. If you see <code>error: out of fuel</code>, add spaces to the end of the line.</li>
+<li>Real Lua is not a font.</li>
+</ul>
+
+<h2 id="installation">5 &ndash; Installation</h2>
+<pre>pre {
+  font-family: Moonotype;
+  font-feature-settings: "calt", "curs";
+  letter-spacing: 0;
+  white-space: pre;
+}</pre>
+<p><a class="download" href="https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2">Download moonotype.woff2</a> (159 KiB)</p>
+</main>
+<footer>Letters from JetBrains Mono, under the <a href="OFL.txt">SIL Open Font License 1.1</a>. Not affiliated with the authors of Lua.</footer>
+</div>
+</body>
+</html>

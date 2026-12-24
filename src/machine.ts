@@ -1,0 +1,253 @@
+/**
+ * A small machine built out of glyphs.
+ *
+ * Its memory is a row of invisible marks at the start of the line: HEAD, then one glyph per cell. A cell's glyph is its
+ * value. A procedure is a contextual lookup that starts at HEAD and sees only the cells it names, so it can match their
+ * values, replace them, and call other procedures by running their lookups at HEAD.
+ *
+ * HarfBuzz charges for every glyph a lookup looks past, so cells that are close together are cheap to use together.
+ */
+import type { GlyphSet, Lookup, Rule } from './otl.ts';
+
+export interface Cell {
+	name: string;
+	values: readonly string[];
+	glyphs: number[];
+	/** Position in memory. Rules match cells in this order. */
+	order: number;
+}
+
+export type Match = Record<string, string | readonly string[]>;
+
+export interface ProcRule {
+	/** Cell values that must match. */
+	when?: Match;
+	/** One glyph that must come after every cell in the rule, for finding things in the program. */
+	find?: GlyphSet;
+	/** New cell values. */
+	set?: Record<string, string>;
+	/** Lookups to run at a matched cell, or at `find`. These may insert and delete glyphs. */
+	at?: Record<string, Lookup>;
+	/** Procedures to run afterwards, in order. */
+	call?: Lookup[];
+}
+
+export const FOUND = 'found';
+
+/** Cells with more values than this are set in two steps. One step needs a lookup for each value. */
+const MAX_DIRECT_VALUES = 32;
+/** With more rules than this, HarfBuzz looks for two glyphs before trying any of them, even if every rule needs only one. */
+const MAX_SLOW_RULES = 4;
+
+export class Machine {
+	private readonly cells = new Map<string, Cell>();
+	/** Cells that take turns in one place in memory, by the name that stands for whichever is there. */
+	private readonly groups = new Map<string, Cell[]>();
+	private readonly setters: Lookup[] = [];
+	/** The lookups that set a cell in two steps, and the glyphs in between. */
+	private readonly placers = new Map<string, Lookup>();
+	private readonly rows = new Map<string, number[]>();
+	private optional = new Set<string>();
+	readonly names: string[] = [];
+	readonly marks = new Set<number>();
+	readonly head: number;
+
+	constructor(baseGlyphs: number) {
+		this.names.length = baseGlyphs;
+		this.head = this.mark('HEAD');
+	}
+
+	/** The lookups that set a cell to a value when they run at the cell. */
+	private change(name: string, value: string): Lookup[] {
+		const { values, glyphs } = this.cell(name);
+		const index = values.indexOf(value);
+		if (index === -1) {
+			throw new Error(`${name} cannot be set to ${value}`);
+		}
+		if (values.length <= MAX_DIRECT_VALUES) {
+			return [this.setter(index)];
+		}
+		// one lookup picks the row and the next picks the column, so it takes far fewer of them than there are values
+		const size = Math.ceil(Math.sqrt(values.length));
+		const rows = this.rows.get(name) ?? Array.from({ length: size }, (_, row) => this.mark(`${name} row ${row}`));
+		this.rows.set(name, rows);
+		const place = (key: string, entries: () => [number, number[]][]): Lookup => {
+			const lookup = this.placers.get(key) ?? { name: key, replace: new Map(entries()) };
+			this.placers.set(key, lookup);
+			return lookup;
+		};
+		const row = Math.floor(index / size);
+		const column = index % size;
+		return [
+			place(`${name} row ${row}`, () => glyphs.map(glyph => [glyph, [rows[row]!]])),
+			place(`${name} column ${column}`, () => rows
+				.map((glyph, at): [number, number[]] => [glyph, [glyphs[(at * size) + column]!]])
+				.filter(([, [target]]) => target !== undefined)),
+		];
+	}
+
+	private compile(rule: ProcRule, visible: Cell[]): Rule {
+		const { when = {}, set = {}, at = {}, call = [] } = rule;
+		const isUsed = (cell: Cell): boolean => cell.name in when || cell.name in set || cell.name in at;
+		const count = rule.find ? visible.length : visible.findLastIndex(cell => isUsed(cell)) + 1;
+		const matched = visible.slice(0, count);
+		const input: GlyphSet[] = [[this.head], ...matched.map(cell => (cell.name in when ? this.valueGlyphs(cell.name, when[cell.name]!) : cell.glyphs))];
+		if (rule.find) {
+			input.push(rule.find);
+		}
+		const position = (name: string): number => ((name === FOUND ? count : matched.findIndex(cell => cell.name === name)) + 1);
+
+		const actions: Rule['actions'] = Object.entries(set)
+			.flatMap(([name, value]) => this.change(name, value).map((lookup): [number, Lookup] => [position(name), lookup]));
+		// a lookup that changes the number of glyphs shifts the positions after it, so these run last to first
+		actions.push(...Object.entries(at)
+			.map(([name, lookup]): [number, Lookup] => [position(name), lookup])
+			.toSorted(([first], [second]) => second - first));
+		actions.push(...call.map((lookup): [number, Lookup] => [0, lookup]));
+		return { input, actions };
+	}
+
+	/** Whether something is always in memory under this name. */
+	private isAlwaysThere(name: string): boolean {
+		return !this.optional.has(name) && !this.groups.values().some(members => members.some(member => member.name === name));
+	}
+
+	/**
+	 * The next cell that is always there after this one. A lookup that sees it stops looking at that point, instead of
+	 * paying to search the rest of the line.
+	 */
+	private stopAfter(last: Cell): GlyphSet {
+		const later = this.cells.values().filter(cell => cell.order > last.order && this.isAlwaysThere(cell.name)).toArray();
+		return later.toSorted((first, second) => first.order - second.order)[0]?.glyphs ?? [];
+	}
+
+	/** Adds a visible glyph. */
+	glyph(name: string): number {
+		this.names.push(name);
+		return this.names.length - 1;
+	}
+
+	/** Adds an invisible glyph that procedures can see. */
+	mark(name: string): number {
+		const id = this.glyph(name);
+		this.marks.add(id);
+		return id;
+	}
+
+	/** Adds cells that share one list of values. The first value is the one a cell starts with. */
+	addCells(names: string[], values: readonly string[]): void {
+		const added = names.map((name): Cell => {
+			return { name, values, glyphs: [], order: 0 };
+		});
+		// ids run value by value so that "this value in any cell" is one range in the font
+		for (const value of values) {
+			for (const cell of added) {
+				cell.glyphs.push(this.mark(`${cell.name}=${value}`));
+			}
+		}
+		for (const cell of added) {
+			this.cells.set(cell.name, cell);
+		}
+	}
+
+	/** Gives one name to cells that take turns in one place, so that rules can match whichever is there. */
+	addGroup(name: string, members: string[]): void {
+		const cells = members.map(member => this.cell(member));
+		this.groups.set(name, cells);
+		this.cells.set(name, { name, values: cells[0]!.values, glyphs: cells.flatMap(cell => cell.glyphs), order: 0 });
+	}
+
+	/**
+	 * Fixes the order of cells in memory. The `optional` ones start out missing, and rules that name a missing cell do not
+	 * match. They have to be inserted at their place in the order, except that they can be in any order among themselves
+	 * as long as no rule names two of them.
+	 */
+	layout(names: string[], optional: string[] = []): void {
+		for (const [index, name] of names.entries()) {
+			this.cell(name).order = index;
+		}
+		for (const [name, members] of this.groups) {
+			this.cell(name).order = Math.max(...members.map(({ order }) => order));
+		}
+		const missing = this.cells.keys().filter(name => !names.includes(name) && !this.groups.has(name)).toArray();
+		if (missing.length > 0) {
+			throw new Error(`the layout must name every cell; missing ${missing.join(', ')}`);
+		}
+		this.optional = new Set(optional);
+	}
+
+	/** The glyphs memory starts as. */
+	initial(): number[] {
+		const cells = this.cells.values().filter(({ name }) => !this.optional.has(name) && !this.groups.has(name)).toArray()
+			.toSorted((first, second) => first.order - second.order);
+		return [this.head, ...cells.map(cell => cell.glyphs[0]!)];
+	}
+
+	cell(name: string): Cell {
+		const cell = this.cells.get(name);
+		if (!cell) {
+			throw new Error(`no cell named ${name}`);
+		}
+		return cell;
+	}
+
+	valueGlyphs(name: string, values: string | readonly string[]): GlyphSet {
+		const members = this.groups.get(name) ?? [this.cell(name)];
+		return [values].flat().flatMap(value => members.map((member) => {
+			const index = member.values.indexOf(value);
+			if (index === -1) {
+				throw new Error(`${name} cannot be ${value}`);
+			}
+			return member.glyphs[index]!;
+		}));
+	}
+
+	/** The lookup that changes any cell to its nth value. Cells share these, so there are only as many as values. */
+	setter(index: number): Lookup {
+		this.setters[index] ??= { name: `set ${index}`, replace: new Map() };
+		return this.setters[index];
+	}
+
+	/** Fills in the setters. Call once every cell exists. */
+	finish(): void {
+		const direct = this.cells.values().filter(({ name, values }) => !this.groups.has(name) && values.length <= MAX_DIRECT_VALUES).toArray();
+		for (const [index, setter] of this.setters.entries()) {
+			for (const { glyphs } of direct) {
+				if (setter && index < glyphs.length) {
+					for (const glyph of glyphs) {
+						setter.replace!.set(glyph, [glyphs[index]!]);
+					}
+				}
+			}
+		}
+	}
+
+	/** Defines a procedure. The first rule that matches runs, and if none do then nothing happens. */
+	proc(name: string, rules: ProcRule[], stops?: GlyphSet): Lookup {
+		return this.define({ name }, rules, stops);
+	}
+
+	/**
+	 * Fills in a procedure that was declared earlier, so procedures can call each other. `stops` are glyphs that come after
+	 * whatever the rules `find`, to end the search when it is not there.
+	 */
+	define(lookup: Lookup, rules: ProcRule[], stops: GlyphSet = []): Lookup {
+		const names = new Set(rules.flatMap(rule => [
+			...Object.keys(rule.when ?? {}),
+			...Object.keys(rule.set ?? {}),
+			...Object.keys(rule.at ?? {}).filter(key => key !== FOUND),
+		]));
+		const visible = [...names].map(key => this.cell(key)).toSorted((first, second) => first.order - second.order);
+		const found = rules.flatMap(rule => rule.find ?? []);
+		const last = visible.at(-1);
+		let ends: GlyphSet = [];
+		if (found.length > 0) {
+			ends = stops;
+		} else if (last && (!this.isAlwaysThere(last.name) || (visible.length === 1 && rules.length > MAX_SLOW_RULES))) {
+			ends = this.stopAfter(last);
+		}
+		lookup.filter = [this.head, ...visible.flatMap(cell => cell.glyphs), ...found, ...ends];
+		lookup.rules = rules.map(rule => this.compile(rule, visible));
+		return lookup;
+	}
+}

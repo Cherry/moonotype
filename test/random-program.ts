@@ -1,0 +1,236 @@
+/**
+ * Writes random programs that finish and stay inside what the font supports. Every variable is kept under a bound, so
+ * that no sum or product gets past the largest number the font can hold.
+ */
+type Random = () => number;
+
+interface Expression {
+	text: string;
+	/** The largest the value can be, ignoring its sign. */
+	max: number;
+	/** Whether something is multiplied outside any parentheses, where the operators around it could change what. */
+	isBareProduct?: boolean;
+}
+
+const ALL_NAMES = ['a', 'b', 'n1', 'sum', 'x_y'];
+const LOOP_NAMES = ['i', 'j', 'k'];
+/** The recursion this allows is well inside what the font can do. */
+const FIRST_ARGUMENT_MAX = 4;
+const VARIABLE_MAX = 999;
+const NUMBER_MAX = 49_999_999;
+
+/** A small seeded generator (mulberry32), so a failure can be run again. */
+function seeded(seed: number): Random {
+	let state = seed;
+	return () => {
+		state = Math.imul(state + 0x6D_2B_79_F5, 1);
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed);
+		return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+	};
+}
+
+/**
+ * With `hasFunction` it defines and calls `f`, and has fewer variables, because names in the function must not be used
+ * outside it: the font does not give them a scope of their own.
+ */
+export function randomProgram(seed: number, hasFunction = false): string {
+	const random = seeded(seed);
+	const below = (count: number): number => Math.floor(random() * count);
+	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
+	const chance = (odds: number): boolean => random() < odds;
+	const repeat = (count: number, make: () => string): string[] => Array.from({ length: count }, make);
+	const loopNames: string[] = [];
+	const variables = hasFunction ? ALL_NAMES.slice(0, 3) : ALL_NAMES;
+	let names = variables;
+	/** The font cannot call functions everywhere, and one that prints cannot be used as a value. */
+	let canCall = false;
+
+	function call(): string {
+		const first = chance(0.5) ? String(below(FIRST_ARGUMENT_MAX)) : `${pick(names)} % ${FIRST_ARGUMENT_MAX}`;
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- arguments can be calls
+		const { text, max } = number(1);
+		return `f(${first}, ${max > VARIABLE_MAX ? `(${text}) % 997` : text})`;
+	}
+
+	function atom(): Expression {
+		if (canCall && chance(0.25)) {
+			return { text: call(), max: VARIABLE_MAX };
+		}
+		if (chance(0.5)) {
+			return { text: pick([...names, ...loopNames]), max: VARIABLE_MAX };
+		}
+		const max = pick([3, 10, 100, 1000]);
+		return { text: String(below(max)), max };
+	}
+
+	function number(depth: number): Expression {
+		if (depth === 0 || chance(0.25)) {
+			return atom();
+		}
+		if (chance(0.1)) {
+			const { text, max } = number(depth - 1);
+			// two minus signs in a row would start a comment
+			return { text: `-(${text})`, max };
+		}
+		const left = number(depth - 1);
+		const right = number(depth - 1);
+		let operator = pick(['+', '-', '*', '//', '%']);
+		if (operator === '*' && left.max * right.max > NUMBER_MAX) {
+			operator = '-';
+		}
+		const max = operator === '*' ? left.max * right.max : left.max + right.max;
+		const isSum = operator === '+' || operator === '-';
+		const operands = [left, right].map(operand => (operand.isBareProduct && !isSum ? `(${operand.text})` : operand.text));
+		const text = operands.join(` ${operator} `);
+		if (chance(0.6)) {
+			return { text: `(${text})`, max };
+		}
+		return { text, max, isBareProduct: operator === '*' || (isSum && Boolean(left.isBareProduct || right.isBareProduct)) };
+	}
+
+	function condition(depth: number): string {
+		const roll = random();
+		if (depth > 0 && roll < 0.3) {
+			return `${condition(depth - 1)} ${pick(['and', 'or'])} ${condition(depth - 1)}`;
+		}
+		if (depth > 0 && roll < 0.4) {
+			return `not (${condition(depth - 1)})`;
+		}
+		if (roll < 0.45) {
+			return pick(['true', 'false', 'nil']);
+		}
+		return `${number(1).text} ${pick(['<', '>', '<=', '>=', '==', '~='])} ${number(1).text}`;
+	}
+
+	/** An expression that keeps a variable under its bound. */
+	function bounded(): string {
+		const { text, max } = number(2);
+		return max > VARIABLE_MAX ? `(${text}) % ${1 + below(VARIABLE_MAX)}` : text;
+	}
+
+	function printed(): string {
+		const roll = random();
+		if (roll < 0.6) {
+			return number(2).text;
+		}
+		if (roll < 0.75) {
+			return condition(1);
+		}
+		if (roll < 0.9) {
+			return pick(['"hi"', '\'it"s\'', '""', '"a, b"']);
+		}
+		return `"v=" .. ${atom().text} .. '.'`;
+	}
+
+	function block(depth: number, isInLoop: boolean): string {
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- statements and blocks contain each other
+		return repeat(1 + below(3), () => statement(depth, isInLoop)).join(chance(0.2) ? '; ' : ' ');
+	}
+
+	function ifStatement(depth: number, isInLoop: boolean): string {
+		const parts = [`if ${condition(1)} then ${block(depth - 1, isInLoop)}`];
+		if (chance(0.4)) {
+			parts.push(`elseif ${condition(1)} then ${block(depth - 1, isInLoop)}`);
+		}
+		if (chance(0.5)) {
+			parts.push(`else ${block(depth - 1, isInLoop)}`);
+		}
+		return [...parts, 'end'].join(' ');
+	}
+
+	function forStatement(depth: number): string {
+		const name = LOOP_NAMES[loopNames.length]!;
+		const range = pick([
+			`1, ${1 + below(5)}`,
+			`${below(9)}, ${below(9)}`,
+			`${below(9)}, ${-below(9)}, -${1 + below(4)}`,
+			`-3, 6, ${1 + below(4)}`,
+		]);
+		loopNames.push(name);
+		const body = block(depth - 1, true);
+		loopNames.pop();
+		return `for ${name} = ${range} do ${body} end`;
+	}
+
+	function statement(depth: number, isInLoop: boolean): string {
+		const roll = random();
+		if (depth > 0 && roll < 0.2) {
+			return ifStatement(depth, isInLoop);
+		}
+		if (depth > 0 && roll < 0.35) {
+			return forStatement(depth);
+		}
+		if (depth > 0 && roll < 0.42) {
+			// counts down a variable of its own, so nothing in the body can keep the loop going
+			const counter = `w${loopNames.length}`;
+			// right after another loop is where it is easiest to get wrong
+			const between = chance(0.3) ? 'for z=1,2 do end ' : '';
+			return `${counter} = ${1 + below(4)} ${hasFunction ? between : ''}while ${counter} > 0 do ${counter} = ${counter} - 1 ${block(0, true)} end`;
+		}
+		if (isInLoop && roll < 0.47) {
+			return `if ${condition(0)} then break end`;
+		}
+		if (roll < 0.6) {
+			const [first, second] = [pick(names), pick(names)];
+			if (first !== second) {
+				const couldCall = canCall;
+				canCall = false;
+				const text = `${first}, ${second} = ${bounded()}, ${bounded()}`;
+				canCall = couldCall;
+				return text;
+			}
+		}
+		if (roll < 0.75) {
+			return `${pick(names)} = ${bounded()}`;
+		}
+		return `print(${repeat(1 + below(3), printed).join(', ')})`;
+	}
+
+	/** A function of `p` and `q`, and whether it returns something. */
+	function functionDefinition(): { text: string; hasValue: boolean; } {
+		names = ['p', 'q'];
+		const returned = (): string => `return ${bounded()}`;
+		const kinds = [
+			() => {
+				return { text: returned(), hasValue: true };
+			},
+			() => {
+				return { text: `if ${condition(1)} then ${returned()} end ${returned()}`, hasValue: true };
+			},
+			() => {
+				return { text: `for k = 1, ${1 + below(3)} do if ${condition(1)} then ${returned()} end q = ${bounded()} end ${returned()}`, hasValue: true };
+			},
+			() => {
+				return { text: `if p < 1 then ${returned()} end return (f(p - 1, ${bounded()}) ${pick(['+', '-'])} ${bounded()}) % 997`, hasValue: true };
+			},
+			() => {
+				return { text: `return p < 1 and ${below(100)} or (${atom().text} + f(p - 1, ${atom().text})) % 991`, hasValue: true };
+			},
+			() => {
+				return { text: `if p < 1 then return end f(p - 1, ${bounded()}) print(p, ${printed()})`, hasValue: false };
+			},
+		];
+		const { text, hasValue } = pick(kinds)();
+		names = variables;
+		return { text: `local function f(p, q) ${text} end`, hasValue };
+	}
+
+	if (hasFunction) {
+		const { text, hasValue } = functionDefinition();
+		canCall = hasValue;
+		return [
+			text,
+			`local a, b, n1 = ${repeat(3, () => String(below(1000))).join(', ')}`,
+			...repeat(2 + below(2), () => (chance(0.3) ? call() : statement(1, false))),
+			// a call right after a value would be read as calling that value
+		].join('; ').concat(`; print(${names.join(', ')})`);
+	}
+
+	return [
+		`local a, b, n1 = ${repeat(3, () => String(below(1000))).join(', ')}`,
+		`local sum, x_y = ${repeat(2, () => String(below(20))).join(', ')}`,
+		...repeat(2 + below(3), () => statement(2, false)),
+		`print(${names.join(', ')})`,
+	].join(' ');
+}
