@@ -60,14 +60,14 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 
 | Program | Line length | Needs, HarfBuzz 15.0 | Needs, Chromium main |
 | --- | --- | --- | --- |
-| squares of 1 to 5 | 30 | 5 | 9 |
-| FizzBuzz to 15 | 135 | 30 | 49 |
-| Fibonacci below 1,000 | 62 | 37 | 67 |
-| primes up to 20 | 109 | 93 | 153 |
-| factorial of 10, recursive | 81 | 81 or less | 111 |
-| Collatz steps from 27 (111 of them) | 138 | 181 | 288 |
+| squares of 1 to 5 | 30 | 30 or less | 8 |
+| FizzBuzz to 15 | 135 | 135 or less | 35 |
+| Fibonacci below 1,000 | 62 | 62 or less | 49 |
+| primes up to 20 | 105 | 105 or less | 119 |
+| factorial of 10, recursive | 81 | 81 or less | 86 |
+| Collatz steps from 27 (111 of them) | 86 | 124 | 188 |
 
-`node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
+`node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
 
 A program also stops after 7,936 steps, so an endless loop cannot freeze a page where the limit is higher.
 
@@ -107,6 +107,7 @@ npm test
 npm run lint
 node scripts/try.ts "print(1+2)"
 node scripts/profile.ts "print(1+2)"
+node scripts/fuel.ts
 node scripts/fuzz.ts 100
 node scripts/screenshot.ts dist/index.html .cache/shots
 ```
