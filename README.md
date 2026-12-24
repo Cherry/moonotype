@@ -6,7 +6,7 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (181 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (191 KiB).
 
 ## Using it
 
@@ -30,12 +30,13 @@ A small part of Lua:
 - integers, strings, `true`, `false` and `nil`
 - `+ - * // %`, comparisons, `and`, `or`, `not` and parentheses
 - `local`, and assignment to up to 3 names at once
-- `if`, `while`, `for` with a step, `do` and `break`
+- `if`, `while`, `repeat`, `for` with a step, `do` and `break`
 - `print`, and `..` directly inside `print`
+- calls with one string and no parentheses, like `print "hi"`
 - functions with up to 3 arguments and one return value, which can call themselves
-- comments
+- comments, and `--[[ block comments ]]`, which can go in the middle of the line
 
-There are no tables, floats, closures, `repeat` or `goto`. Using one is an `unsupported syntax` error.
+There are no tables, floats, closures or `goto`. Using one is an `unsupported syntax` error.
 
 Where it differs from real Lua:
 
@@ -47,7 +48,7 @@ Where it differs from real Lua:
 - A function cannot be called in an assignment to several names, or in the header of a `for` inside a function.
 - A call that returns nothing prints `nil`.
 - `print` puts a space between values, not a tab, and prints each one as it goes. If a later one fails, the earlier ones have already appeared.
-- Syntax errors other than mismatched blocks appear when the program reaches them.
+- Syntax errors other than mismatched blocks and unfinished block comments appear when the program reaches them.
 - Strings can be printed, stored and compared for equality when they are the same literal. Comparing two different literals is an error, and so is arithmetic on a string.
 
 ## Fuel

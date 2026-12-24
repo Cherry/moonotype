@@ -41,6 +41,14 @@ describe('programs', () => {
 		['output wider than the page', `print("${'0123456789'.repeat(9)}")`, `${'0123456789'.repeat(9)}\n`],
 		['an empty print', 'print() print(1)', '\n1\n'],
 		['a string printed often enough to pass HarfBuzz\'s limits', 'for i=1,100 do print("moon") end', 'moon\n'.repeat(100)],
+		['repeat runs its body before the condition', 'local i=5 repeat print(i) i=i+1 until i>3 print("end", i)', '5\nend 6\n'],
+		['repeat inside repeat', 'local i=0 repeat i=i+1 local j=0 repeat j=j+1 print(i, j) until j>=i until i>=2', '1 1\n2 1\n2 2\n'],
+		['break out of repeat does not evaluate its condition', 'local i=0 repeat i=i+1 if i==1 then break end until i+nil print(i)', '1\n'],
+		['a loop soon after a repeat', 'local i=0 repeat i=i+1 until i>2 while i>0 do i=i-1 if i==1 then break end end print(i)', '1\n'],
+		['break after skipping a loop', 'for i=1,3 do if false then while true do end end if i==2 then break end print(i) end print(5)', '1\n5\n'],
+		['comments in the middle', 'print(1 --[[ "one ] ]] + 2) --[[]] print(4)--[[ last ]]', '3\n4\n'],
+		['a line comment with brackets in it', 'print(1) -- [[ x ]] print(2)', '1\n'],
+		['strings without parentheses', 'print "a" for i=1,2 do print \'b\' end', 'a\nb\nb\n'],
 		['a loop right after another one', 'for i=1,2 do print(i) end while true do print(3) break end', '1\n2\n3\n'],
 	])('%s', (_, program, output) => {
 		expect(run(program)).toEqual({ source: program.padEnd(1500), output });
@@ -54,6 +62,9 @@ describe('programs', () => {
 		['returning out of a loop', 'local function f(n) for i=1,9 do if i > n then return i end end end for k=1,2 do print(f(k)) end', '2\n3\n'],
 		['a call as a statement', 'local function f(x) print(x) return end f(1) f("two")', '1\ntwo\n'],
 		['and/or do not call what they do not need', 'local x = 0 local function f() x = x + 1 return x end print(false and f(), 1 or 2 + f(), true and f())', 'false 1 1\n'],
+		['a string argument without parentheses', 'local function f(s) return s end print(f "x")', 'x\n'],
+		['break out of repeat does not call what is in its condition', 'local function f(n) print("called") return n > 2 end local i = 0 repeat i = i + 1 if i == 2 then break end until f(i) print(i)', 'called\n2\n'],
+		['returning out of repeat', 'local function f(n) repeat n = n - 1 if n == 2 then return 7 end until n < 0 return n end print(f(4), f(1))', '7 -1\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
 	])('functions: %s', (_, program, output) => {
 		expect(run(program, 3000)).toEqual({ source: program.padEnd(3000), output });
@@ -76,6 +87,9 @@ describe('errors', () => {
 		['break outside a loop', 'break', ERRORS.syntax],
 		['an unfinished expression', 'print(1 +)', ERRORS.syntax],
 		['a missing end', 'if true then print(1)', ERRORS.blocks],
+		['repeat closed with end', 'repeat print(1) end', ERRORS.blocks],
+		['until without repeat', 'if true then print(1) until true', ERRORS.blocks],
+		['an unfinished comment', 'print(1) --[[ open ]', ERRORS.blocks],
 		['blocks nested too deep', `${'do '.repeat(6)}${'end '.repeat(6)}`, ERRORS.blocks],
 		['functions as values', 'local f = function() end', ERRORS.unsupported],
 		['functions in blocks', 'do local function f() end end', ERRORS.unsupported],

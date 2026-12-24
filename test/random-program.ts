@@ -166,7 +166,12 @@ export function randomProgram(seed: number, hasFunction = false): string {
 			const counter = `w${loopNames.length}`;
 			// right after another loop is where it is easiest to get wrong
 			const between = chance(0.3) ? 'for z=1,2 do end ' : '';
-			return `${counter} = ${1 + below(4)} ${hasFunction ? between : ''}while ${counter} > 0 do ${counter} = ${counter} - 1 ${block(0, true)} end`;
+			const setup = `${counter} = ${1 + below(4)} ${hasFunction ? between : ''}`;
+			const body = `${counter} = ${counter} - 1 ${block(0, true)}`;
+			if (chance(0.5)) {
+				return `${setup}repeat ${body} until ${counter} < 1${chance(0.3) ? ` or ${condition(0)}` : ''}`;
+			}
+			return `${setup}while ${counter} > 0 do ${body} end`;
 		}
 		if (isInLoop && roll < 0.47) {
 			return `if ${condition(0)} then break end`;
@@ -183,6 +188,9 @@ export function randomProgram(seed: number, hasFunction = false): string {
 		}
 		if (roll < 0.75) {
 			return `${pick(names)} = ${bounded()}`;
+		}
+		if (roll < 0.78) {
+			return pick(['print "s"', '--[[ print(1) ]]', 'print(--[[ x ]] 2)']);
 		}
 		return `print(${repeat(1 + below(3), printed).join(', ')})`;
 	}

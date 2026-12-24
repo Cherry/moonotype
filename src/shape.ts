@@ -5,7 +5,7 @@ import { OUT_OF_FUEL } from './lua.ts';
 
 import type { MoonotypeFont } from './build.ts';
 
-const PROGRAM_GLYPHS = new Set(['plain', 'identifier', 'code', 'double', 'single', 'comment']);
+const PROGRAM_GLYPHS = new Set(['plain', 'identifier', 'code', 'double', 'single', 'comment', 'block']);
 const OUTPUT_GLYPHS = new Set(['output', 'error', 'newline', 'return', 'wrap']);
 
 export interface Result {
