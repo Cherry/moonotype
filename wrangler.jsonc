@@ -7,5 +7,7 @@
 	"routes": [{ "pattern": "moonotype.jross.dev", "custom_domain": true }],
 	"assets": {
 		"directory": "./dist"
-	}
+	},
+	// wrangler preview, which Workers Builds runs for each pull request, refuses to start without this
+	"previews": {}
 }
