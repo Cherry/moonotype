@@ -101,6 +101,7 @@ HarfBuzz also tries the rules of a lookup one by one, which takes time but no fu
 | `src/lua.ts` | the interpreter: lexer, arithmetic, statements, printing |
 | `src/machine.ts` | cells and procedures, on top of lookups |
 | `src/otl.ts` | writes the GSUB, GPOS and GDEF tables |
+| `src/share.ts` | combines small lookups, because there is only room for about 5,000 |
 | `src/font.ts` | reads the source font, writes the new one |
 | `src/build.ts` | puts the font together |
 | `src/shape.ts` | runs programs with HarfBuzz, for tests and scripts |

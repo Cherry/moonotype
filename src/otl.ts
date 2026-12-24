@@ -1,4 +1,5 @@
 /** Serializes the OpenType layout tables (GSUB, GPOS, GDEF) from a small in-memory model of lookups. */
+import { shareSubstitutions } from './share.ts';
 
 export type GlyphSet = readonly number[];
 
@@ -28,6 +29,8 @@ export interface Lookup {
 	seesText?: boolean;
 }
 
+/** Lookup headers are found through 16-bit offsets. */
+export const HEADER_LIMIT = 0x01_00_00;
 const IGNORE_BASES = 0x00_02;
 const USE_MARK_FILTERING_SET = 0x00_10;
 /** Class-based rules are quick to reject, but past this many per original rule separate subtables are quicker. */
@@ -456,7 +459,7 @@ export interface LayoutStats {
 	lookups: number;
 	subtables: number;
 	filters: number;
-	/** How much of the 64 KiB that lookup headers must fit in is used. */
+	/** How much of HEADER_LIMIT is used. */
 	headerBytes: number;
 }
 
@@ -488,6 +491,7 @@ function lookupFlag({ filter, seesText }: Lookup): number {
 
 /** Builds GSUB from the lookups that run in order on every line, plus whatever they call. */
 export function buildGsub(topLevel: Lookup[], feature: string): { gsub: Uint8Array; markSets: GlyphSet[]; stats: LayoutStats; lookupNames: string[]; } {
+	shareSubstitutions(reachable(topLevel).keys().toArray(), topLevel);
 	const indexes = reachable(topLevel);
 	const indexOf: IndexOf = lookup => indexes.get(lookup)!;
 
@@ -548,17 +552,23 @@ export function buildGsub(topLevel: Lookup[], feature: string): { gsub: Uint8Arr
 		const { type, subtables: parts } = encode(lookup);
 		const ids = parts.map(bytes => subtableId(type, bytes));
 		const markSet = lookup.filter ? markSetId(lookup.filter) : undefined;
-		return { ids, markSet, flag: lookupFlag(lookup), size: 6 + (2 * ids.length) + (markSet === undefined ? 0 : 2) };
+		const flag = lookupFlag(lookup);
+		return { key: [flag, markSet, ...ids].join(','), ids, markSet, flag, size: 6 + (2 * ids.length) + (markSet === undefined ? 0 : 2) };
 	}).toArray();
 
 	const list = new Bytes().u16(headers.length);
 	let headerBytes = 2 + (2 * headers.length);
-	for (const { size } of headers) {
-		list.u16(headerBytes);
-		headerBytes += size;
+	// passes that repeat need an entry in the list each, but those can all point at one header
+	const headerAt = new Map<string, number>();
+	for (const { key, size } of headers) {
+		if (!headerAt.has(key)) {
+			headerAt.set(key, headerBytes);
+			headerBytes += size;
+		}
+		list.u16(headerAt.get(key)!);
 	}
 	const extensionAt = (id: number): number => headerBytes + (8 * id);
-	for (const { ids, markSet, flag } of headers) {
+	for (const { ids, markSet, flag } of new Map(headers.map(header => [header.key, header])).values()) {
 		const start = list.length;
 		list.u16(7).u16(flag).u16(ids.length);
 		for (const id of ids) {
