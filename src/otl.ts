@@ -378,19 +378,34 @@ function readAhead(rule: Rule): Rule {
 function encodeRules(rules: Rule[], indexOf: IndexOf): Encoded {
 	const isChained = rules.some(rule => rule.back?.length || rule.ahead?.length);
 	const single = isChained ? chainSubtable : contextSubtable;
-	const pack = (part: Rule[]): Uint8Array[] => {
+	const pack = (part: Rule[]): Uint8Array | undefined => {
 		if (part.length === 1) {
-			return [single(part[0]!, indexOf)];
+			return single(part[0]!, indexOf);
 		}
-		const packed = part.some(rule => rule.back?.length) ? undefined : classSubtable(part, isChained, indexOf);
-		if (packed) {
-			return [packed];
-		}
-		// one broad rule can keep a whole list from packing, so pack the parts of the list that can be
-		const middle = Math.ceil(part.length / 2);
-		return [...pack(part.slice(0, middle)), ...pack(part.slice(middle))];
+		return part.some(rule => rule.back?.length) ? undefined : classSubtable(part, isChained, indexOf);
 	};
-	return { type: isChained ? 6 : 5, subtables: pack(rules) };
+	// One broad rule can keep a whole list from packing. HarfBuzz searches the line again for each subtable, so each one
+	// takes as many of the rules that are left as it can.
+	const subtables: Uint8Array[] = [];
+	let start = 0;
+	while (start < rules.length) {
+		let count = 1;
+		let packed = pack(rules.slice(start, start + 1))!;
+		let tooMany = rules.length - start + 1;
+		while (tooMany - count > 1) {
+			const middle = Math.floor((count + tooMany) / 2);
+			const attempt = pack(rules.slice(start, start + middle));
+			if (attempt) {
+				count = middle;
+				packed = attempt;
+			} else {
+				tooMany = middle;
+			}
+		}
+		subtables.push(packed);
+		start += count;
+	}
+	return { type: isChained ? 6 : 5, subtables };
 }
 
 interface FeatureLookups {
