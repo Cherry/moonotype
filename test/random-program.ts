@@ -14,6 +14,9 @@ interface Expression {
 
 const ALL_NAMES = ['a', 'b', 'n1', 'sum', 'x_y'];
 const LOOP_NAMES = ['i', 'j', 'k'];
+const ARRAY_NAMES = ['t', 'u'];
+/** Two arrays that start with 3 items can both grow to this without running out of room. */
+const ITEMS_MAX = 6;
 /** The recursion this allows is well inside what the font can do. */
 const FIRST_ARGUMENT_MAX = 4;
 const VARIABLE_MAX = 999;
@@ -32,16 +35,26 @@ function seeded(seed: number): Random {
 
 /**
  * With `hasFunction` it defines and calls `f`, and has fewer variables, because names in the function must not be used
- * outside it: the font does not give them a scope of their own.
+ * outside it: the font does not give them a scope of their own. `hasArrays` leaves out variables too, to stay under the
+ * limit on names.
  */
-export function randomProgram(seed: number, hasFunction = false): string {
+export function randomProgram(seed: number, { hasFunction = false, hasArrays = false } = {}): string {
 	const random = seeded(seed);
 	const below = (count: number): number => Math.floor(random() * count);
 	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
 	const chance = (odds: number): boolean => random() < odds;
 	const repeat = (count: number, make: () => string): string[] => Array.from({ length: count }, make);
 	const loopNames: string[] = [];
-	const variables = hasFunction ? ALL_NAMES.slice(0, 3) : ALL_NAMES;
+	let variables = ALL_NAMES;
+	if (hasArrays) {
+		variables = ALL_NAMES.slice(0, 2);
+	} else if (hasFunction) {
+		variables = ALL_NAMES.slice(0, 3);
+	}
+	let arrays: string[] = [];
+	if (hasArrays) {
+		arrays = hasFunction ? ARRAY_NAMES.slice(0, 1) : ARRAY_NAMES;
+	}
 	let names = variables;
 	/** The font cannot call functions everywhere, and one that prints cannot be used as a value. */
 	let canCall = false;
@@ -53,7 +66,20 @@ export function randomProgram(seed: number, hasFunction = false): string {
 		return `f(${first}, ${max > VARIABLE_MAX ? `(${text}) % 997` : text})`;
 	}
 
+	/** An item that is always there, because no array is ever empty. */
+	function item(depth: number): string {
+		const array = pick(arrays);
+		if (chance(0.3)) {
+			return `${array}[${pick(['1', `#${array}`])}]`;
+		}
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- an index can have items in it
+		return `${array}[(${number(depth).text}) % #${array} + 1]`;
+	}
+
 	function atom(): Expression {
+		if (hasArrays && chance(0.4)) {
+			return { text: chance(0.25) ? `#${pick(arrays)}` : item(0), max: VARIABLE_MAX };
+		}
 		if (canCall && chance(0.25)) {
 			return { text: call(), max: VARIABLE_MAX };
 		}
@@ -153,7 +179,38 @@ export function randomProgram(seed: number, hasFunction = false): string {
 		return `for ${name} = ${range} do ${body} end`;
 	}
 
+	function arrayStatement(isInLoop: boolean): string {
+		const array = pick(arrays);
+		const roll = random();
+		if (roll < 0.35) {
+			return `${item(1)} = ${bounded()}`;
+		}
+		if (roll < 0.55) {
+			return `if #${array} < ${ITEMS_MAX} then ${array}[#${array} + 1] = ${bounded()} end`;
+		}
+		if (roll < 0.7) {
+			return `if #${array} > 1 then ${array}[#${array}] = nil end`;
+		}
+		if (roll < 0.85) {
+			const couldCall = canCall;
+			canCall = false;
+			const text = `${item(1)}, ${item(0)} = ${chance(0.5) ? item(0) : bounded()}, ${item(1)}`;
+			canCall = couldCall;
+			return text;
+		}
+		if (roll < 0.9 && !isInLoop) {
+			return `${array} = {${repeat(1 + below(3), bounded).join(', ')}}`;
+		}
+		if (roll < 0.95) {
+			return `${pick(arrays)} = ${pick(arrays)}`;
+		}
+		return `print(${pick(arrays)} == ${pick(arrays)}, ${array}[#${array} + 1], #{${bounded()}, 2} + 1)`;
+	}
+
 	function statement(depth: number, isInLoop: boolean): string {
+		if (hasArrays && chance(0.35)) {
+			return arrayStatement(isInLoop);
+		}
 		const roll = random();
 		if (depth > 0 && roll < 0.2) {
 			return ifStatement(depth, isInLoop);
@@ -224,15 +281,27 @@ export function randomProgram(seed: number, hasFunction = false): string {
 		return { text: `local function f(p, q) ${text} end`, hasValue };
 	}
 
+	const declareArrays = arrays.map(name => `local ${name} = {${repeat(3, () => String(below(1000))).join(', ')}}`);
+	const printArrays = arrays.map(name => `for i = 1, #${name} do print(${name}[i]) end`);
 	if (hasFunction) {
 		const { text, hasValue } = functionDefinition();
 		canCall = hasValue;
 		return [
+			...declareArrays,
 			text,
-			`local a, b, n1 = ${repeat(3, () => String(below(1000))).join(', ')}`,
+			`local ${variables.join(', ')} = ${variables.map(() => String(below(1000))).join(', ')}`,
 			...repeat(2 + below(2), () => (chance(0.3) ? call() : statement(1, false))),
 			// a call right after a value would be read as calling that value
-		].join('; ').concat(`; print(${names.join(', ')})`);
+		].join('; ').concat(...printArrays.map(text => `; ${text}`), `; print(${names.join(', ')})`);
+	}
+	if (hasArrays) {
+		return [
+			`local a, b = ${below(1000)}, ${below(1000)}`,
+			...declareArrays,
+			...repeat(2 + below(3), () => statement(2, false)),
+			...printArrays,
+			'print(a, b)',
+		].join(' ');
 	}
 
 	return [

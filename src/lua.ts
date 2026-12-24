@@ -43,6 +43,12 @@ const STACK_DEPTH = 20;
 const CALL_DEPTH = 10;
 const TARGETS = 3;
 const STRINGS = 20;
+/** All arrays share these items, in blocks. An array starts with one block, and grows into the next if that is still free. */
+const ITEMS = 24;
+const BLOCK_ITEMS = 6;
+const ARRAYS = ITEMS / BLOCK_ITEMS;
+/** Every type is taken, so an array is a string with a number that no string has. This is the first digit of those. */
+const ARRAY_TENS = String(STRINGS / 10);
 /**
  * HarfBuzz abandons a rule once the lookups it calls have added about 60 glyphs, and each printed character adds one. So
  * running is split into passes that each get a new allowance. Early passes are short because output only gets out of the
@@ -81,8 +87,10 @@ const PRECEDENCE: Record<string, number> = {
 	'%': 6,
 	'neg': 7,
 	'not': 7,
+	'#': 7,
 };
-const BINARY = Object.keys(PRECEDENCE).filter(op => op !== 'neg' && op !== 'not');
+const UNARY = new Set(['neg', 'not', '#']);
+const BINARY = Object.keys(PRECEDENCE).filter(op => !UNARY.has(op));
 const COMPARISONS = BINARY.filter(op => PRECEDENCE[op] === 3);
 /** `and` and `or` when the left side has already decided, so that function calls on the right side do not run. */
 const DECIDED = ['and decided', 'or decided'];
@@ -90,7 +98,9 @@ const DECIDED = ['and decided', 'or decided'];
 const CALLS = Array.from({ length: VARIABLES }, (_, index) => `call${index}`);
 const LATER_ARGUMENTS = ['argument 2', 'argument 3'];
 const ARGUMENTS = [...CALLS, ...LATER_ARGUMENTS];
-const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), ...DECIDED, ...ARGUMENTS];
+/** On the stack inside `{}`, inside an index, and while the value for an item is evaluated. Each says which array it is for. */
+const [BUILDING, READING, FINDING, WRITING] = ['build', 'read', 'find', 'write'].map(name => Array.from({ length: ARRAYS }, (_, array) => `${name}${array}`)) as [string[], string[], string[], string[]];
+const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), ...DECIDED, ...ARGUMENTS, ...BUILDING, ...READING, ...FINDING, ...WRITING];
 /** Operators that can skip the stack when a single value follows them. */
 const DIRECT = BINARY.filter(op => op !== '..');
 /** The ones that are joined with that value into one token. */
@@ -116,6 +126,10 @@ export const ERRORS: Record<string, string> = {
 	variables: 'too many variables',
 	concat: '.. only joins strings and numbers in print',
 	range: 'number too big',
+	index: 'this only works on an array',
+	gap: 'arrays cannot have gaps',
+	full: 'no room left for arrays',
+	array: 'cannot print an array',
 	loop: '\'for\' needs numbers and a non-zero step',
 	steps: 'too many steps',
 };
@@ -134,7 +148,7 @@ const LOOP_DOS = new Set(['whiledo', 'fordo']);
 const LOOP_ENDS = ['endwhile', 'endfor'];
 const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return'];
 const UNSUPPORTED_WORDS = ['goto', 'in'];
-const SYMBOLS = ['==', '~=', '<=', '>=', '//', '..', '<', '>', '=', '+', '-', '*', '%', '(', ')', ',', ';'];
+const SYMBOLS = ['==', '~=', '<=', '>=', '//', '..', '<', '>', '=', '+', '-', '*', '%', '(', ')', ',', ';', '{', '}', '[', ']', '#'];
 const ALPHANUMERIC = CHARACTERS.filter(char => /\w/.test(char));
 
 const range = (count: number): number[] => Array.from({ length: count }, (_, index) => index);
@@ -272,6 +286,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			[`set${slot}`, [`id${slot}`, '=']],
 			[`set${slot}`, ['local', `id${slot}`, '=']],
 			[`print id${slot}`, ['print(', `id${slot}`, ')']],
+			[`index id${slot}`, [`id${slot}`, '[']],
+			[`# id${slot}`, ['#', `id${slot}`]],
 			...depths.flatMap((depth): [string, string[]][] => [
 				[`for${depth} id${slot}`, [`for${depth}`, `id${slot}`, '=']],
 				...['if', 'elseif', 'while', 'until'].map((word): [string, string[]] => [`${word}${depth} id${slot}`, [`${word}${depth}`, `id${slot}`]]),
@@ -289,6 +305,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'leave',
 		// where a function returns to
 		'resume',
+		']=',
+		'][',
+		// reading an item, when the index is only the next token
+		...identifiers.map(name => `item ${name}`),
 	])];
 	const defines = numbered('define', VARIABLES);
 	const tokens = new Map(tokenNames.map(name => [name, machine.mark(`token ${name}`)]));
@@ -324,13 +344,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...numbered('assign', TARGETS),
 		'single',
 		'discard',
+		// swapping two items, before and after the first value
+		'items',
+		'items kept',
 		'return',
 		'print()',
 		'print',
 		'print..',
 		...['if', 'while', 'until', 'start', 'limit', 'step'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
-	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'operand', 'operator', 'print', 'halt'];
+	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'halt'];
 	const programPoints = ['before', ...tokenNames];
 	const control: [name: string, values: readonly string[]][] = [
 		// output goes before this
@@ -365,11 +388,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// how many functions are running, and the place in the stack of the parameter being set
 	machine.addCells(['LEVEL'], range(CALL_DEPTH + 1).map(String));
 	machine.addCells(['FRAME'], range(STACK_DEPTH + 1).map(String));
+	const lengths = numbered('LENGTH', ARRAYS);
+	machine.addCells(lengths, range(ITEMS + 1).map(String));
+	machine.addCells(['BLOCKS'], range(ARRAYS + 1).map(String));
 	machine.addCells(['PC'], programPoints);
 
 	// A is where values end up and B is the right operand. Programs that need the others get them added to every column,
 	// because every glyph in memory costs time.
+	const items = numbered('ITEM', ITEMS);
 	const optionalRegisters = [
+		...items,
 		'R',
 		...numbered('STACK', STACK_DEPTH),
 		...numbered('TEMP', TARGETS - 1),
@@ -393,7 +421,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.addCells(registerCells, range(10).map(String));
 	machine.addCells(sweepCells, range(10).map(String));
 	machine.addGroup(RESULT, ends);
-	const optionalCells = [...saved, ...restores, ...loopVariables, ...targets.slice(1), 'LEVEL', 'FRAME'];
+	const heapCells = [...lengths, 'BLOCKS'];
+	const optionalCells = [...saved, ...restores, ...loopVariables, ...targets.slice(1), 'LEVEL', 'FRAME', ...heapCells];
 	machine.layout([
 		...control.map(([name]) => name),
 		targets[0]!,
@@ -959,6 +988,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				when: { [typeOfA]: typed('str'), [typeOfB]: typed('str') },
 				call: [compare('A,B'), machine.proc(`strings ${name}`, [
 					{ when: { [RESULT]: EQUAL }, set: setType(same) },
+					...[typeOfA, typeOfB].map((operand): ProcRule => {
+						return { when: { [operand.replace('type', '1')]: ARRAY_TENS }, set: { ...setType(different), [RESULT]: EQUAL } };
+					}),
 					{ set: { ...setType('strings'), [RESULT]: EQUAL } },
 				])],
 			},
@@ -1038,16 +1070,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const loadLeft = machine.proc('load left side', range(STACK_DEPTH).map((depth) => {
 		return { when: { DEPTH: String(depth + 1) }, call: [copy(`STACK${depth}>A`)] };
 	}));
-	const reduce = machine.proc('reduce', [
-		...Object.entries(operations).map(([op, operation]): ProcRule => {
-			return {
-				when: { TOP: op },
-				call: [...(BINARY.includes(op) ? [copy('A>B'), loadLeft] : []), operation, popFrame],
-			};
-		}),
-		{ when: { TOP: DECIDED }, call: [loadLeft, popFrame] },
-		{ call: [raise('syntax')] },
-	]);
+
 
 	// ---- printing ---------------------------------------------------------------------------------------------------
 
@@ -1069,7 +1092,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const twoDigits = (value: number, register = 'A'): Record<string, string> => {
 		return { [`${register}.0`]: String(value % 10), [`${register}.1`]: String(Math.floor(value / 10)) };
 	};
+	const arrayIs = (array: number): Record<string, string | string[]> => {
+		return { [typeOfA]: typed('str'), ...twoDigits(STRINGS + array) };
+	};
+	const isArray = { [typeOfA]: typed('str'), 'A.1': ARRAY_TENS };
 	const printValue = machine.proc('print value', [
+		{ when: isArray, call: [raise('array')] },
 		{ when: { [typeOfA]: INT }, call: [printInteger] },
 		{ when: { [typeOfA]: NEG }, call: [print('-'), printInteger] },
 		...['nil', 'true', 'false'].map((word): ProcRule => {
@@ -1325,7 +1353,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			call: [allocate(restores[first]!), assign(`${restores[first]!}:${LAST}`)],
 		};
 	})));
-	const canCall = continuations.filter(name => !name.startsWith('assign') && !functionDepths.some(depth => ['start', 'limit', 'step'].some(part => name === `${part}${depth}`)));
+	const canCall = continuations.filter(name => !/^(?:assign|items)/.test(name) && !functionDepths.some(depth => ['start', 'limit', 'step'].some(part => name === `${part}${depth}`)));
 	const enterFunction = machine.proc('enter function', [
 		{
 			when: { THEN: canCall },
@@ -1404,6 +1432,150 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ set: { MODE: 'halt' } },
 	]);
 
+	// ---- arrays -----------------------------------------------------------------------------------------------------
+
+	// Each item is a register, which is added the first time it is written. Memory is given out a block at a time and never
+	// taken back, except that an array which shrinks out of its last block frees that if nothing has been given out since.
+	const indexTokens = identifiers.map(name => `index ${name}`);
+	const lengthTokens = identifiers.map(name => `# ${name}`);
+	const directTokens = identifiers.map(name => `item ${name}`);
+	const nilA = machine.proc('A := nil', [{ set: setType('nil') }]);
+	const sizeOf = (array: number): number => ITEMS - (array * BLOCK_ITEMS);
+	const itemOf = (array: number, index: number): string => items[(array * BLOCK_ITEMS) + index]!;
+	// The type of the index is checked first, so that rules start with its digits: HarfBuzz tries every rule whose first two
+	// cells match, and each try pays for the trip to the length again.
+	const indexIs = (index: number): Record<string, string> => twoDigits(index + 1);
+	const lengthFrom = (length: number): string[] => range(ITEMS + 1).slice(length).map(String);
+	/** Adds B to an array that has this many items, which may take another block. */
+	const appendRules = (array: number, length: number, when: ProcRule['when'] = {}): ProcRule[] => {
+		const cell = lengths[array]!;
+		if (length === sizeOf(array)) {
+			return [{ when: { ...when, [cell]: String(length) }, call: [raise('full')] }];
+		}
+		const item = itemOf(array, length);
+		const store = [allocate(item), copy(`B>${item}`)];
+		const longer = { [cell]: String(length + 1) };
+		if (length === 0 || length % BLOCK_ITEMS > 0) {
+			return [{ when: { ...when, [cell]: String(length) }, set: longer, call: store }];
+		}
+		const block = array + (length / BLOCK_ITEMS);
+		return [
+			{ when: { ...when, [cell]: String(length), BLOCKS: String(block) }, set: { ...longer, BLOCKS: String(block + 1) }, call: store },
+			{ when: { ...when, [cell]: String(length) }, call: [raise('full')] },
+		];
+	};
+	const readFrom = READING.map((_, array) => machine.proc(`read from ${array}`, [
+		...range(sizeOf(array)).map((index): ProcRule => {
+			return { when: { ...indexIs(index), [lengths[array]!]: lengthFrom(index + 1) }, call: [copy(`${itemOf(array, index)}>A`)] };
+		}),
+		{ call: [nilA] },
+	]));
+	const readAt = READING.map((_, array) => machine.proc(`read at ${array}`, [
+		{ when: { [typeOfA]: INT }, call: [ifDigits(`check read from ${array}`, 'A', 2, [nilA], [readFrom[array]!])] },
+		{ when: { [typeOfA]: errorTypes } },
+		{ call: [nilA] },
+	]));
+	const readItem = machine.proc('read item', READING.map((top, array): ProcRule => {
+		return { when: { TOP: [top, FINDING[array]!] }, call: [readAt[array]!] };
+	}));
+	const loadIndex = [next, loadValue('A')];
+	/** Reads an item without using the stack, for an index that is a single value. */
+	const readDirectly = machine.proc('read directly', [
+		...readAt.map((read, array): ProcRule => {
+			return { when: arrayIs(array), call: [...loadIndex, read] };
+		}),
+		{ when: { TOP: DECIDED }, call: loadIndex },
+		{ call: [ifMatters('direct index', [raise('index')], []), ...loadIndex] },
+	]);
+	const writeTo = WRITING.map((_, array) => {
+		const cell = lengths[array]!;
+		const size = sizeOf(array);
+		return machine.proc(`write to ${array}`, [
+			...range(size).flatMap((index): ProcRule[] => [
+				{ when: { ...indexIs(index), [cell]: lengthFrom(index + 1) }, call: [copy(`B>${itemOf(array, index)}`)] },
+				...appendRules(array, index, indexIs(index)),
+			]),
+			{ when: { ...indexIs(size), [cell]: String(size) }, call: [raise('full')] },
+			{ call: [raise('gap')] },
+		]);
+	});
+	/** Writing nil makes an array shorter, or does nothing past its end. */
+	const removeFrom = WRITING.map((_, array) => {
+		const cell = lengths[array]!;
+		return machine.proc(`remove from ${array}`, range(sizeOf(array)).flatMap((index): ProcRule[] => {
+			const shorter: ProcRule = { when: { ...indexIs(index), [cell]: String(index + 1) }, set: { [cell]: String(index) } };
+			const rules: ProcRule[] = [shorter, { when: { ...indexIs(index), [cell]: lengthFrom(index + 2) }, call: [raise('gap')] }];
+			if (index > 0 && index % BLOCK_ITEMS === 0) {
+				const block = array + (index / BLOCK_ITEMS);
+				rules.unshift({ when: { ...shorter.when, BLOCKS: String(block + 1) }, set: { ...shorter.set, BLOCKS: String(block) } });
+			}
+			return rules;
+		}));
+	});
+	const writeItem = machine.proc('write item', [
+		...raiseErrors,
+		{ call: [copy('A>B'), loadLeft, machine.proc('write', [
+			...raiseErrors,
+			...WRITING.flatMap((top, array): ProcRule[] => [
+				{ when: { TOP: top, [typeOfA]: INT, [typeOfB]: typed('nil') }, call: [ifDigits(`check remove from ${array}`, 'A', 2, [], [removeFrom[array]!])] },
+				{ when: { TOP: top, [typeOfA]: INT }, call: [ifDigits(`check write to ${array}`, 'A', 2, [raise('gap')], [writeTo[array]!])] },
+			]),
+			{ call: [raise('gap')] },
+		])] },
+	]);
+	/** Moves on to evaluating an index, once the array is in A. */
+	const openIndex = (tops: string[]): Lookup => machine.proc(`open ${tops[0]}`, [
+		...tops.map((top, array): ProcRule => {
+			return { when: arrayIs(array), call: push(top) };
+		}),
+		{ call: [...push(tops[0]!), ifMatters('index', [raise('index')], [])] },
+	]);
+	/** Keeps an index that is in A until there is a value for its item. */
+	const closeFind = [keepArgument, machine.proc('close find', FINDING.map((top, array): ProcRule => {
+		return { when: { TOP: top }, set: { TOP: WRITING[array]! } };
+	}))];
+	const openRead = openIndex(READING);
+	const openFind = openIndex(FINDING);
+	const loadLength = machine.proc('load length', [
+		...lengths.map((cell, array): ProcRule => {
+			return {
+				when: arrayIs(array),
+				call: [machine.proc(`A := ${cell}`, range(sizeOf(array) + 1).map((length): ProcRule => {
+					return { when: { [cell]: String(length) }, set: { ...setType('int'), ...twoDigits(length) } };
+				})), clearRest('A')],
+			};
+		}),
+		{ when: { TOP: DECIDED }, call: [nilA] },
+		{ call: [ifMatters('length', [raise('index')], [nilA])] },
+	]);
+	const reduce = machine.proc('reduce', [
+		...Object.entries(operations).map(([op, operation]): ProcRule => {
+			return {
+				when: { TOP: op },
+				call: [...(BINARY.includes(op) ? [copy('A>B'), loadLeft] : []), operation, popFrame],
+			};
+		}),
+		{ when: { TOP: '#' }, call: [popFrame, loadLength] },
+		{ when: { TOP: DECIDED }, call: [loadLeft, popFrame] },
+		{ call: [raise('syntax')] },
+	]);
+	const openArray = machine.proc('open array', [
+		...BUILDING.map((top, array): ProcRule => {
+			return { when: { BLOCKS: String(array) }, set: { [lengths[array]!]: '0', BLOCKS: String(array + 1) }, call: push(top) };
+		}),
+		{ call: [raise('full')] },
+	]);
+	const append = machine.proc('append', [
+		...raiseErrors,
+		{ when: { [typeOfA]: typed('nil') }, call: [raise('gap')] },
+		...BUILDING.map((top, array): ProcRule => {
+			return { when: { TOP: top }, call: [copy('A>B'), machine.proc(`append to ${array}`, range(sizeOf(array) + 1).flatMap(length => appendRules(array, length)))] };
+		}),
+	]);
+	const closeArray = machine.proc('close array', BUILDING.map((top, array): ProcRule => {
+		return { when: { TOP: top }, set: { ...setType('str'), ...twoDigits(STRINGS + array) }, call: [clearRest('A'), popFrame, next] };
+	}));
+
 	// ---- statements -------------------------------------------------------------------------------------------------
 
 	// `break` stops at `until` because nothing marks where its condition ends. The loop is not running any more by then, so
@@ -1449,6 +1621,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: 'break' }, call: [breakLoop] },
 		{ when: { TOKEN: CALLS }, set: { ...operand, THEN: 'discard' } },
 		{ when: { TOKEN: defines }, call: [skipFunction] },
+		{ when: { TOKEN: indexTokens }, set: { ...operand, THEN: 'discard' }, call: [loadVariable('A'), openFind, next] },
+		{ when: { TOKEN: directTokens }, set: { MODE: 'item target', THEN: 'discard' }, call: [loadVariable('A'), openFind, ...loadIndex, ...closeFind] },
 		{ when: { TOKEN: 'resume' }, call: [next] },
 		{ when: { TOKEN: 'return' }, set: { ...operand, THEN: 'return' }, call: [next] },
 		{ when: { TOKEN: ['leave', 'endfunction'] }, set: setType('nil'), call: [returnValue] },
@@ -1502,6 +1676,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	]);
 	const runPrint = machine.proc('print', [{ when: { TOKEN: '(' }, set: { ...operand, THEN: 'print()' }, call: [next] }, syntaxError]);
 
+	const runItemTarget = machine.proc('item target', [
+		{ when: { THEN: 'discard', TOKEN: ',' }, set: { THEN: 'items' }, call: [next] },
+		{ when: { THEN: 'items', TOKEN: indexTokens }, set: operand, call: [loadVariable('A'), openFind, next] },
+		syntaxError,
+	]);
+
 	// ---- expressions ------------------------------------------------------------------------------------------------
 
 	const runOperand = machine.proc('operand', [
@@ -1509,9 +1689,15 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: '(' }, call: [next, ...push('(')] },
 		{ when: { TOKEN: '-' }, call: [next, ...push('neg')] },
 		{ when: { TOKEN: 'not' }, call: [next, ...push('not')] },
+		{ when: { TOKEN: '#' }, call: [next, ...push('#')] },
 		...CALLS.map((name): ProcRule => {
 			return { when: { TOKEN: name }, call: [next, ...push(name)] };
 		}),
+		{ when: { TOKEN: indexTokens }, call: [loadVariable('A'), openRead, next] },
+		{ when: { TOKEN: directTokens }, set: operator, call: [loadVariable('A'), readDirectly] },
+		{ when: { TOKEN: lengthTokens }, set: operator, call: [loadVariable('A'), loadLength, next] },
+		{ when: { TOKEN: '{' }, call: [openArray, next] },
+		{ when: { TOP: BUILDING, TOKEN: '}' }, set: operator, call: [closeArray] },
 		// a call without arguments passes a nil that the function has no parameter for
 		{ when: { TOP: CALLS, TOKEN: ')' }, set: { ...operator, ...setType('nil') } },
 		{ when: { THEN: 'print()', TOP: 'none', TOKEN: ')' }, set: statement, call: [next, endLine] },
@@ -1762,6 +1948,13 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ when: { TOKEN: op }, set: operand, call: [next, ...(op in pushLogic ? [pushLogic[op]!] : push(op))] },
 		]),
 		{ when: { TOP: '(', TOKEN: ')' }, call: [next, popFrame] },
+		{ when: { TOP: READING, TOKEN: ']' }, call: [readItem, popFrame, next] },
+		{ when: { TOP: READING, TOKEN: '][' }, set: operand, call: [readItem, popFrame, openRead, next] },
+		{ when: { TOP: FINDING, TOKEN: '][' }, set: operand, call: [readItem, popFrame, openFind, next] },
+		{ when: { TOP: FINDING, TOKEN: ']=' }, set: operand, call: [...closeFind, next] },
+		{ when: { TOP: FINDING, TOKEN: ']' }, set: { MODE: 'item target' }, call: [...closeFind, next] },
+		{ when: { TOP: BUILDING, TOKEN: [',', ';'] }, set: operand, call: [append, next] },
+		{ when: { TOP: BUILDING, TOKEN: '}' }, call: [append, closeArray] },
 		{ when: { TOKEN: 'resume' }, call: [next] },
 		...LATER_ARGUMENTS.map((name, index): ProcRule => {
 			return { when: { TOP: [CALLS, ...LATER_ARGUMENTS][index]!, TOKEN: ',' }, set: operand, call: [checkArgument(`check before ${name}`, [keepArgument, next, ...push(name)])] };
@@ -1769,6 +1962,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOP: LATER_ARGUMENTS.at(-1)!, TOKEN: ',' }, call: [raise('arguments')] },
 		{ when: { TOP: ARGUMENTS, TOKEN: ')' }, call: [checkArgument('check last argument', [callFunction])] },
 		{ when: { TOP: 'none' }, call: [finish] },
+		{ when: { TOP: WRITING, THEN: 'discard' }, set: statement, call: [writeItem, popFrame] },
+		{ when: { TOP: WRITING, THEN: 'items', TOKEN: ',' }, set: { ...operand, THEN: 'items kept' }, call: [allocate('TEMP0'), copy('A>TEMP0'), next] },
+		{ when: { TOP: WRITING, THEN: 'items kept' }, set: statement, call: [writeItem, popFrame, copy('TEMP0>A'), writeItem, popFrame] },
 		{ call: [reduce] },
 	]);
 
@@ -1781,6 +1977,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'assign local': runAssign,
 		'target': runTarget,
 		'target local': runTarget,
+		'item target': runItemTarget,
 		'operand': runOperand,
 		'operator': runOperator,
 		'print': runPrint,
@@ -1817,8 +2014,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...DIRECT.map(op => direct(op)),
 		...JOINED.flatMap(op => ints.slice(10).map(name => `${direct(op)} ${name}`)),
 		...CALLS,
+		'{',
 	].filter(name => name !== '..');
 	const declareB = machine.proc('declare B', [{ find: tokensOf(needsB), call: [allocate('B')] }], [eof]);
+	const declareArrays = machine.proc('declare arrays', [{
+		find: [token('{')],
+		call: [machine.proc('add heap', [{ at: { [RESULT]: replace('insert heap', ends.flatMap(name => machine.cell(name).glyphs)
+			.map(glyph => [glyph, [glyph, ...heapCells.map(cell => machine.cell(cell).glyphs[0]!)]])) } }])],
+	}], [eof]);
 	const declareFunctions = machine.proc('declare functions', [{ find: tokensOf([...CALLS, ...defines]), call: [allocate('LEVEL'), allocate('FRAME')] }], [eof]);
 
 	// ---- lexer ------------------------------------------------------------------------------------------------------
@@ -2193,9 +2396,19 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinNames('local define', ['local', 'function'], ['('], slot => defines[slot]!),
 		joinNames('define', ['function'], ['('], slot => defines[slot]!),
 		joinNames('call', [], ['('], slot => CALLS[slot]!),
+		joinNames('index', [], ['['], slot => `index id${slot}`),
+		// this is the length of the item
+		{ input: [[token('#')], tokensOf(identifiers), [token('[')]], actions: [] },
+		joinNames('length', ['#'], [], slot => `# id${slot}`),
+		joinInto(']=', [[token(']')], [token('=')]], 0, [[']', ']=']]),
+		joinInto('][', [[token(']')], [token('[')]], 0, [[']', '][']]),
 	]);
+	const joinIndexes = amongText('join indexes', [{
+		input: [tokensOf(indexTokens), tokensOf(atoms), [token(']')]],
+		actions: [[2, remove], [0, replace('direct index', indexTokens.map((name, slot) => [token(name), [token(directTokens[slot]!)]]))]],
+	}]);
 	const literalDigits = tokensOf(numbered('digit', 10));
-	const valueEnds = [...tokensOf([...atoms, ')']), ...literalDigits];
+	const valueEnds = [...tokensOf([...atoms, ')', ']', ...lengthTokens]), ...literalDigits];
 	// an operator can skip the stack if a single value comes after it, and then nothing that binds tighter
 	const markDirect = amongText('direct operators', [1, 2, 3, 5, 6].flatMap((precedence) => {
 		const ops = DIRECT.filter(op => PRECEDENCE[op] === precedence);
@@ -2429,6 +2642,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		takeTokens,
 		joinDigits,
 		joinCalls,
+		joinIndexes,
 		markDirect,
 		joinTokens,
 		padBlocks,
@@ -2441,6 +2655,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...declareFrom(0),
 		declareB,
 		declareFunctions,
+		declareArrays,
 		machine.proc('first token', [{ at: { PC: move }, call: [next] }]),
 		// each pass needs a lookup of its own, because a lookup only runs once however often it is listed
 		...RUN_PASSES.flatMap(([passes, ticks]) => range(passes).flatMap(() => [{ ...commit }, { ...run(ticks) }])),
