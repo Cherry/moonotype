@@ -60,8 +60,8 @@ const GATHERED_PER_TRIP = 8;
 export const PAGE_WIDTH = 80;
 
 export const CHARACTERS = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(32 + index));
-/** Copies of the visible characters that look the same apart from colour. */
-export const VARIANTS = ['identifier', 'keyword', 'double', 'single', 'comment', 'output', 'error'] as const;
+/** Copies of the visible characters that look the same apart from colour. `block` is for comments that can end before the line does. */
+export const VARIANTS = ['identifier', 'keyword', 'double', 'single', 'comment', 'block', 'output', 'error'] as const;
 export type Variant = typeof VARIANTS[number];
 
 const PRECEDENCE: Record<string, number> = {
@@ -125,14 +125,15 @@ export const OUT_OF_FUEL = 'out of fuel';
 const TYPES = ['nil', 'int', 'neg', 'false', 'true', 'str', ...Object.keys(VALUE_ERRORS)];
 const FALSY = ['nil', 'false'];
 
-const BLOCK_OPENERS = ['if', 'while', 'for', 'do'];
-const NESTED_WORDS = [...BLOCK_OPENERS, 'else', 'elseif', 'end'];
+const BLOCK_OPENERS = ['if', 'while', 'for', 'do', 'repeat'];
+const BLOCK_CLOSERS = ['end', 'until'];
+const NESTED_WORDS = [...BLOCK_OPENERS, 'else', 'elseif', ...BLOCK_CLOSERS];
 const BLOCK_WORDS = [...NESTED_WORDS, 'function'];
 /** What `do` and `end` become when they belong to a loop. */
 const LOOP_DOS = new Set(['whiledo', 'fordo']);
 const LOOP_ENDS = ['endwhile', 'endfor'];
 const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return'];
-const UNSUPPORTED_WORDS = ['goto', 'in', 'repeat', 'until'];
+const UNSUPPORTED_WORDS = ['goto', 'in'];
 const SYMBOLS = ['==', '~=', '<=', '>=', '//', '..', '<', '>', '=', '+', '-', '*', '%', '(', ')', ',', ';'];
 const ALPHANUMERIC = CHARACTERS.filter(char => /\w/.test(char));
 
@@ -273,7 +274,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			[`print id${slot}`, ['print(', `id${slot}`, ')']],
 			...depths.flatMap((depth): [string, string[]][] => [
 				[`for${depth} id${slot}`, [`for${depth}`, `id${slot}`, '=']],
-				...['if', 'elseif', 'while'].map((word): [string, string[]] => [`${word}${depth} id${slot}`, [`${word}${depth}`, `id${slot}`]]),
+				...['if', 'elseif', 'while', 'until'].map((word): [string, string[]] => [`${word}${depth} id${slot}`, [`${word}${depth}`, `id${slot}`]]),
 			]),
 		]),
 		...strings.map((name): [string, string[]] => [`print ${name}`, ['print(', name, ')']]),
@@ -327,7 +328,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'print()',
 		'print',
 		'print..',
-		...['if', 'while', 'start', 'limit', 'step'].flatMap(name => numbered(name, BLOCK_DEPTH)),
+		...['if', 'while', 'until', 'start', 'limit', 'step'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
 	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'operand', 'operator', 'print', 'halt'];
 	const programPoints = ['before', ...tokenNames];
@@ -529,7 +530,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const leaveLoop = depths.map(depth => raw(`leave loop ${depth}`, [machine.head, pointsOn[depth]!], [{ input: [head, [pointsOn[depth]!]], actions: [[1, switchOff]] }]));
 	const exitLoop = depths.map(depth => sequence(`exit loop ${depth}`, [
 		leaveLoop[depth]!,
-		seek(`skip loop ${depth}`, [], LOOP_ENDS.map(word => `${word}${depth}`)),
+		seek(`skip loop ${depth}`, startingWith(`until${depth}`), LOOP_ENDS.map(word => `${word}${depth}`)),
 	]));
 	const jumpBack = depths.map(depth => sequence(`jump back ${depth}`, [raw(`PC to loop ${depth}`, [machine.head, pointsOn[depth]!, ...pc], [{
 		input: [head, [pointsOn[depth]!], pc],
@@ -1405,9 +1406,21 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// ---- statements -------------------------------------------------------------------------------------------------
 
+	// `break` stops at `until` because nothing marks where its condition ends. The loop is not running any more by then, so
+	// the condition becomes the side of an `or` that does not matter.
+	const decideCondition = sequence('decide condition', [machine.proc('A := true', [{ set: setType('true') }]), ...push('or decided')]);
+	const skipCondition = depths.map(depth => raw(`skip condition ${depth}`, [machine.head, pointsOn[depth]!, ...pc], [
+		{ input: [head, [pointsOn[depth]!]], actions: [] },
+		{ input: [head, pc], actions: [[0, decideCondition]] },
+	]));
 	/** Starts evaluating a condition, which may have its first name joined to it. */
 	const startCondition = (word: string, depth: number, then = word): ProcRule[] => {
-		const check = word === 'while' && depth >= MAIN_DEPTH ? checkReentry.slice(depth - MAIN_DEPTH, depth - MAIN_DEPTH + 1) : [];
+		const check: Lookup[] = [];
+		if (word === 'while' && depth >= MAIN_DEPTH) {
+			check.push(checkReentry[depth - MAIN_DEPTH]!);
+		} else if (word === 'until') {
+			check.push(skipCondition[depth]!);
+		}
 		return [
 			{ when: { TOKEN: `${word}${depth}` }, set: { ...operand, THEN: `${then}${depth}` }, call: [...check, next] },
 			{ when: { TOKEN: identifiers.map(name => `${word}${depth} ${name}`) }, set: { ...operator, THEN: `${then}${depth}` }, call: [...check, loadVariable('A'), next] },
@@ -1442,6 +1455,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...depths.flatMap((depth): ProcRule[] => [
 			...startCondition('if', depth),
 			...startCondition('while', depth),
+			...startCondition('until', depth),
+			{ when: { TOKEN: `repeat${depth}` }, call: [...(depth < MAIN_DEPTH ? [] : [checkReentry[depth - MAIN_DEPTH]!]), next] },
 			...slots.map((slot): ProcRule => {
 				return {
 					when: { TOKEN: `for${depth} id${slot}` },
@@ -1543,6 +1558,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: `whiledo${depth}` }, set: statement, call: [next] },
 		syntaxError,
 	]));
+	// everything before the PC is done once an outermost loop is, and an end like that of other loops says so
+	const endRepeat = replace('end repeat', pc.map(glyph => [glyph, [token('endwhile0'), glyph]]));
+	const finishUntil = depths.map(depth => machine.proc(`finish until ${depth}`, [
+		{ when: { [typeOfA]: typed(...FALSY) }, set: statement, call: [jumpBack[depth]!] },
+		{ set: statement, call: [leaveLoop[depth]!], ...((depth === 0) && { at: { PC: endRepeat } }) },
+	]));
 	const notANumber: ProcRule = { when: { [typeOfA]: NOT_NUMBER }, call: [raise('loop')] };
 	const finishStart = depths.map(depth => machine.proc(`finish start ${depth}`, [
 		notANumber,
@@ -1578,7 +1599,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { THEN: 'single' }, call: [storeTarget[0]!, machine.proc('finish single', [{ ...discardNext, call: [next] }, { set: statement }])] },
 		{ when: { THEN: 'return' }, call: [returnValue] },
 		{ when: { THEN: 'discard' }, call: [machine.proc('finish discard', [{ ...discardNext, call: [next] }, { set: statement }])] },
-		...Object.entries({ assign: finishTarget, if: finishIf, while: finishWhile, start: finishStart, limit: finishLimit, step: finishStep })
+		...Object.entries({ assign: finishTarget, if: finishIf, while: finishWhile, until: finishUntil, start: finishStart, limit: finishLimit, step: finishStep })
 			.flatMap(([name, lookups]) => lookups.map((lookup, index): ProcRule => {
 				return { when: { THEN: `${name}${index}` }, call: [lookup] };
 			})),
@@ -1824,7 +1845,13 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// identifiers never contain quotes, so their copies of them are free to mean "opens a string"
 	const openQuote = (quote: string): number => variantOf('identifier', quote);
 	const everyPlain = characters.values().toArray();
+	const toBlock = recolor('block');
+	const inBlock = variants.block.values().toArray();
+	const bracket = variantOf('block', ']');
+	const notBracket = inBlock.filter(glyph => glyph !== bracket);
 	const stringsAndComments = context('strings and comments', [
+		{ back: [notBracket], input: [everyPlain], actions: [[0, toBlock]] },
+		{ back: [[bracket], notBracket], input: [everyPlain], actions: [[0, toBlock]] },
 		{ back: [variants.comment.values().toArray()], input: [everyPlain], actions: [[0, toComment]] },
 		...quotes.map(({ quote, variant }): Rule => {
 			const inside = [openQuote(quote), ...CHARACTERS.filter(char => char !== quote).map(char => variantOf(variant, char))];
@@ -1836,6 +1863,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				actions: [[0, replace(`open ${quote}`, [[plain(quote), [openQuote(quote)]]])]],
 			};
 		}),
+		{ input: [[plain('-')]], ahead: [[plain('-')], [plain('[')], [plain('[')]], actions: [[0, toBlock]] },
 		{ input: [[plain('-')]], ahead: [[plain('-')]], actions: [[0, toComment]] },
 	]);
 
@@ -1844,6 +1872,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const space = plain(' ');
 	const trailing = variants.comment.values().toArray();
 	const undecidedEof = undecidedBlocks.get('eof')!;
+	const endAfter = replace('end after', visible.map(glyph => [glyph, [glyph, undecidedEof]]));
+	const unfinished = replace('unfinished comment', inBlock.map(glyph => [glyph, [glyph, mismatched, undecidedEof]]));
 	const findEnd = [
 		context('last space', [
 			{ input: [[space]], ahead: [visible], actions: [] },
@@ -1854,7 +1884,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ back: [trailing], input: [trailing], actions: [] },
 			{ input: [trailing], actions: [[0, replace('end before', trailing.map(glyph => [glyph, [undecidedEof, glyph]]))]] },
 			{ input: [visible], ahead: [visible], actions: [] },
-			{ input: [visible], actions: [[0, replace('end after', visible.map(glyph => [glyph, [glyph, undecidedEof]]))]] },
+			{ back: [[bracket]], input: [[bracket]], actions: [[0, endAfter]] },
+			{ input: [inBlock], actions: [[0, unfinished]] },
+			{ input: [visible], actions: [[0, endAfter]] },
 		]),
 	];
 
@@ -1957,7 +1989,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			}),
 			...[
 				{ before: [...BLOCK_OPENERS, ...LOOP_DOS, 'else', 'elseif'], inner: depth + 1, current: depth },
-				{ before: ['end'], inner: depth, current: depth - 1 },
+				{ before: BLOCK_CLOSERS, inner: depth, current: depth - 1 },
 			]
 				// after the outermost block it is as if there had not been one
 				.filter(({ current }) => current >= 0 && !(current === MAIN_DEPTH - 1 && depth === MAIN_DEPTH)).flatMap(({ before, inner, current }): Rule[] => [
@@ -1968,7 +2000,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 							actions: [[0, inner === MAIN_DEPTH || inner === BLOCK_DEPTH ? mismatch : decide(`${word}${inner}`)]],
 						};
 					}),
-					...['else', 'elseif', 'end'].map((word): Rule => {
+					...['else', 'elseif', ...BLOCK_CLOSERS].map((word): Rule => {
 						return {
 							back: [blockTokensAt(before, depth)],
 							input: [undecided(word)],
@@ -1980,7 +2012,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				]),
 		]),
 		{ back: [[mismatched]], input: [undecidedBlocks.values().toArray()], actions: [[0, mismatch]] },
-		...decideOutside([[textToken('function'), ...blockTokensAt(['end'], MAIN_DEPTH)]], true),
+		...decideOutside([[textToken('function'), ...blockTokensAt(BLOCK_CLOSERS, MAIN_DEPTH)]], true),
 		...decideOutside(undefined, false),
 	], blockMarks);
 	const decideBlocks = context('blocks', [
@@ -1988,13 +2020,18 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...decideOutside(undefined, false),
 	], blockMarks);
 	// with only one depth in sight, the opening word before an `end` is the one it closes
-	const decideEnds = depths.map(depth => context(`ends ${depth}`, ['while', 'for'].map((word): Rule => {
-		return {
-			back: [blockTokensAt([word], depth)],
-			input: [blockTokensAt(['end'], depth)],
-			actions: [[0, replace(`to end${word}${depth}`, [[textToken(`end${depth}`), [textToken(`end${word}${depth}`)]]])]],
-		};
-	}), blockTokensAt([...BLOCK_OPENERS, 'end'], depth)));
+	const wrongCloser = replace('wrong closer', depths.flatMap(depth => blockTokensAt(BLOCK_CLOSERS, depth)).map(glyph => [glyph, [mismatched]]));
+	const decideEnds = depths.map(depth => context(`ends ${depth}`, [
+		...['while', 'for'].map((word): Rule => {
+			return {
+				back: [blockTokensAt([word], depth)],
+				input: [blockTokensAt(['end'], depth)],
+				actions: [[0, replace(`to end${word}${depth}`, [[textToken(`end${depth}`), [textToken(`end${word}${depth}`)]]])]],
+			};
+		}),
+		{ back: [blockTokensAt(['repeat'], depth)], input: [blockTokensAt(['end'], depth)], actions: [[0, wrongCloser]] },
+		{ back: [blockTokensAt(BLOCK_OPENERS.filter(word => word !== 'repeat'), depth)], input: [blockTokensAt(['until'], depth)], actions: [[0, wrongCloser]] },
+	], blockTokensAt([...BLOCK_OPENERS, ...BLOCK_CLOSERS], depth)));
 
 	// ---- names ------------------------------------------------------------------------------------------------------
 
@@ -2148,7 +2185,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		before.length,
 		slots.map(slot => [`id${slot}`, result(slot)]),
 	);
+	const closeCall = replace('close call', tokensOf(strings).map(glyph => [glyph, [glyph, token(')')]]));
+	const openCall = replace('open call', slots.map(slot => [token(`id${slot}`), [token(CALLS[slot]!)]]));
 	const joinCalls = amongText('join calls', [
+		// a string can be an argument without any parentheses
+		{ input: [tokensOf(identifiers), tokensOf(strings)], actions: [[1, closeCall], [0, openCall]] },
 		joinNames('local define', ['local', 'function'], ['('], slot => defines[slot]!),
 		joinNames('define', ['function'], ['('], slot => defines[slot]!),
 		joinNames('call', [], ['('], slot => CALLS[slot]!),
@@ -2174,24 +2215,26 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const joinTokens = amongText('join tokens', [
 		joinNames('local set', ['local'], ['='], slot => `set${slot}`),
 		joinNames('set', [], ['='], slot => `set${slot}`),
+		joinInto('print string', [[token('print')], tokensOf(strings)], 1, strings.map(name => [name, `print ${name}`])),
 		joinInto('print', [[token('print(')], tokensOf([...identifiers, ...strings]), [token(')')]], 1, [...identifiers, ...strings].map(name => [name, `print ${name}`])),
 		...depths.flatMap(depth => [
 			joinNames(`for${depth}`, [`for${depth}`], ['='], slot => `for${depth} id${slot}`),
-			...['if', 'elseif', 'while'].map(word => joinNames(`${word}${depth}`, [`${word}${depth}`], [], slot => `${word}${depth} id${slot}`)),
+			...['if', 'elseif', 'while', 'until'].map(word => joinNames(`${word}${depth}`, [`${word}${depth}`], [], slot => `${word}${depth} id${slot}`)),
 		]),
 		...JOINED.map(op => joinInto(direct(op), [[token(direct(op))], tokensOf(values)], 1, values.map(name => [name, `${direct(op)} ${name}`]))),
 	]);
 	// the PC is one token ahead, so an empty block would let it run past the end that a skip has to find
 	const blockStarts = tokensOf(['then', 'break', ...['else', ...LOOP_DOS].flatMap(word => numbered(word, BLOCK_DEPTH))]);
-	const blockEnds = tokensOf(tokenNames.filter(name => /^(?:end|endwhile|endfor|else|elseif)\d/.test(name)));
+	const blockEnds = tokensOf(tokenNames.filter(name => /^(?:end|endwhile|endfor|else|elseif|until)\d/.test(name)));
 	const everyLoopEnd = tokensOf(LOOP_ENDS.flatMap(word => numbered(word, BLOCK_DEPTH)));
 	const whiles = tokensOf(tokenNames.filter(name => /^while\d/.test(name)));
 	const padBlocks = amongText('pad empty blocks', [
 		// it would also switch on the next loop while this one is still running
 		{ input: [everyLoopEnd], ahead: [whiles], actions: [[0, replace('pad loop', everyLoopEnd.map(glyph => [glyph, [glyph, token(';')]]))]] },
+		// it would switch on a loop in a block that is about to be skipped, and `break` would then leave that one
 		{
 			input: [blockStarts],
-			ahead: [blockEnds],
+			ahead: [[...blockEnds, ...whiles]],
 			actions: [[0, replace('pad', blockStarts.map(glyph => [glyph, [glyph, token(';')]]))]],
 		},
 		{
@@ -2200,6 +2243,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			actions: [[0, replace('to leave', [[token('return'), [token('leave')]]])]],
 		},
 	]);
+	// The same goes for a loop soon after `until`, because the PC is past the condition by the time that jumps back.
+	const repeats = tokensOf(numbered('repeat', BLOCK_DEPTH));
+	const untils = tokensOf(tokenNames.filter(name => /^until\d/.test(name)));
+	const padUntil = context('pad until', [{
+		back: [untils],
+		input: [[...whiles, ...repeats]],
+		actions: [[0, replace('pad after until', [...whiles, ...repeats].map(glyph => [glyph, [token(';'), token(';'), glyph]]))]],
+	}], [...untils, ...whiles, ...repeats]);
 	// Every closing parenthesis after a call could be the call's, so the PC gets a place to wait at after each of them.
 	const markResumes = context('resume', [{
 		back: [tokensOf([...CALLS, 'resume'])],
@@ -2243,7 +2294,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const finishTokens = replace('points and spares', [
 		...depths.flatMap((depth): [number, number[]][] => [
 			...tokensOf(startingWith(`while${depth}`)).map((glyph): [number, number[]] => [glyph, [pointsOff[depth]!, glyph]]),
-			[token(`fordo${depth}`), [token(`fordo${depth}`), pointsOff[depth]!]],
+			...tokensOf([`fordo${depth}`, `repeat${depth}`]).map((glyph): [number, number[]] => [glyph, [glyph, pointsOff[depth]!]]),
 		]),
 		// the PC gets one token ahead, and must not get to a loop after the function that way
 		[token('endfunction'), tokensOf(['endfunction', ';'])],
@@ -2381,6 +2432,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		markDirect,
 		joinTokens,
 		padBlocks,
+		padUntil,
 		markResumes,
 		gather,
 		finishTokens,

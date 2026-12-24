@@ -26,7 +26,7 @@ import type { Exit, LayoutStats } from './otl.ts';
 const root = path.resolve(import.meta.dirname, '..');
 const sourceFile = path.join(root, 'node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff');
 
-const COLORS: Partial<Record<Variant, number>> = { double: 0, single: 0, comment: 1, output: 2, error: 3, keyword: 4 };
+const COLORS: Partial<Record<Variant, number>> = { double: 0, single: 0, comment: 1, block: 1, output: 2, error: 3, keyword: 4 };
 const LIGHT: Rgb[] = [[0x0A, 0x72, 0x3C], [0x7A, 0x7F, 0x8C], [0x1D, 0x4E, 0xD8], [0xC0, 0x26, 0x26], [0x7A, 0x36, 0xB1]];
 const DARK: Rgb[] = [[0x8F, 0xD6, 0x94], [0x7D, 0x85, 0x99], [0xF2, 0xD4, 0x7C], [0xFF, 0x8A, 0x80], [0xC9, 0xA6, 0xF5]];
 
