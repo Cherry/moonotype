@@ -35,7 +35,7 @@ export interface ProcRule {
 export const FOUND = 'found';
 
 /** Cells with more values than this are set in two steps. One step needs a lookup for each value. */
-const MAX_DIRECT_VALUES = 32;
+const MAX_DIRECT_VALUES = 64;
 /** With more rules than this, HarfBuzz looks for two glyphs before trying any of them, even if every rule needs only one. */
 const MAX_SLOW_RULES = 4;
 

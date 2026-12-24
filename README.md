@@ -6,7 +6,7 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (191 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (221 KiB).
 
 ## Using it
 
@@ -34,9 +34,10 @@ A small part of Lua:
 - `print`, and `..` directly inside `print`
 - calls with one string and no parentheses, like `print "hi"`
 - functions with up to 3 arguments and one return value, which can call themselves
+- arrays: `{1, 2, 3}`, `t[i]`, `t[i] = v`, `#t`, arrays in arrays, and swaps like `t[i], t[j] = t[j], t[i]`
 - comments, and `--[[ block comments ]]`, which can go in the middle of the line
 
-There are no tables, floats, closures or `goto`. Using one is an `unsupported syntax` error.
+There are no tables with other keys, floats, closures or `goto`. Using one is an error.
 
 Where it differs from real Lua:
 
@@ -45,8 +46,11 @@ Where it differs from real Lua:
 - Each name is one variable for the whole program, so an inner `local` with the same name overwrites the outer one, and a loop variable outlives its loop.
 - Functions are defined at the top level with `function f(a, b)` or `local function f(a, b)`, and are not values. Only their parameters are separate for each call.
 - Recursion goes about 10 calls deep before `stack overflow`, and a function cannot call itself from inside its own loop.
-- A function cannot be called in an assignment to several names, or in the header of a `for` inside a function.
+- A function cannot be called in an assignment to several names or items, or in the header of a `for` inside a function.
 - A call that returns nothing prints `nil`.
+- All arrays share room for 24 items, given out 6 at a time. An array takes the next 6 when it grows, so it can only do that while nothing else has them. An array that is no longer used keeps its room. Running out is a `no room left for arrays` error.
+- Arrays start at 1 and cannot have gaps: only the item after the last can be added, and only the last can be set to `nil`.
+- `#` only works on arrays. Arrays cannot be printed, and there is no `table` library.
 - `print` puts a space between values, not a tab, and prints each one as it goes. If a later one fails, the earlier ones have already appeared.
 - Syntax errors other than mismatched blocks and unfinished block comments appear when the program reaches them.
 - Strings can be printed, stored and compared for equality when they are the same literal. Comparing two different literals is an error, and so is arithmetic on a string.
@@ -66,6 +70,7 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 | Fibonacci below 1,000 | 62 | 62 or less | 49 |
 | primes up to 20 | 105 | 105 or less | 119 |
 | factorial of 10, recursive | 81 | 81 or less | 86 |
+| sorting 5 numbers | 147 | 147 or less | 78 |
 | Collatz steps from 27 (111 of them) | 86 | 124 | 188 |
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
@@ -88,6 +93,8 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division.
 
 Distance is what costs the most, so most of the design is about keeping memory, tokens and the program counter close together.
+
+HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. The lookup that fetches the next token has about 2,000 rules, so the common tokens come first.
 
 | File | What it does |
 | --- | --- |

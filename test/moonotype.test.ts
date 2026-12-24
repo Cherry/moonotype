@@ -17,7 +17,7 @@ function run(program: string, length = 1500): ReturnType<Shaper['run']> {
 	return shaper.run(program.padEnd(length));
 }
 
-const UNFINISHED = new Set([OUT_OF_FUEL, ERRORS.steps, ERRORS.deep]);
+const UNFINISHED = new Set([OUT_OF_FUEL, ERRORS.steps, ERRORS.deep, ERRORS.full]);
 const FIZZBUZZ = 'for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end';
 
 describe('programs', () => {
@@ -49,6 +49,15 @@ describe('programs', () => {
 		['comments in the middle', 'print(1 --[[ "one ] ]] + 2) --[[]] print(4)--[[ last ]]', '3\n4\n'],
 		['a line comment with brackets in it', 'print(1) -- [[ x ]] print(2)', '1\n'],
 		['strings without parentheses', 'print "a" for i=1,2 do print \'b\' end', 'a\nb\nb\n'],
+		['arrays', 'local t = {5, "a", nil == nil,} t[2] = t[1] + 1 t[#t + 1] = -7 print(t[1], t[2], t[3], t[4], t[5], #t)', '5 6 true -7 nil 4\n'],
+		['setting the last item to nil makes an array shorter', 'local t = {1, 2} t[#t] = nil print(#t, t[2]) t[2] = 3 print(#t, t[2])', '1 nil\n2 3\n'],
+		['arrays are the same only if they are one array', 'local a, b = {1}, {1} local c = a c[1] = 2 print(a == b, a ~= b, a == c, a == 1, a[1], b[1])', 'false true true false 2 1\n'],
+		['arrays in arrays', 'local m = {{1, 2}, {3}} m[2][2] = m[1][1] + 4 for i = 1, #m do print(#m[i] + 0, m[i][2]) end', '2 2\n2 5\n'],
+		['swapping items', 'local t = {1, 2, 3} local i = 1 t[i], t[i + 2] = t[i + 2], t[i] print(t[1], t[2], t[3])', '3 2 1\n'],
+		['sorting', 'local t = {5, 3, 9, 1} for i = 1, #t do for j = 1, #t - i do if t[j] > t[j + 1] then t[j], t[j + 1] = t[j + 1], t[j] end end end print(t[1], t[2], t[3], t[4])', '1 3 5 9\n'],
+		['an array that takes up all the memory', 'local t = {} for i = 1, 24 do t[i] = i * i end print(#t, t[1], t[7], t[24])', '24 1 49 576\n'],
+		['room that an array gives back', 'local t = {1, 2, 3, 4, 5, 6, 7} t[7] = nil local u, v, w = {8}, {9}, {10} print(#t, t[6], u[1], v[1], w[1])', '6 6 8 9 10\n'],
+		['skipped indexes are not errors', 'local x print(x and x[1], x and #x, x and x[1] + #x[2])', 'nil nil nil\n'],
 		['a loop right after another one', 'for i=1,2 do print(i) end while true do print(3) break end', '1\n2\n3\n'],
 	])('%s', (_, program, output) => {
 		expect(run(program)).toEqual({ source: program.padEnd(1500), output });
@@ -65,6 +74,9 @@ describe('programs', () => {
 		['a string argument without parentheses', 'local function f(s) return s end print(f "x")', 'x\n'],
 		['break out of repeat does not call what is in its condition', 'local function f(n) print("called") return n > 2 end local i = 0 repeat i = i + 1 if i == 2 then break end until f(i) print(i)', 'called\n2\n'],
 		['returning out of repeat', 'local function f(n) repeat n = n - 1 if n == 2 then return 7 end until n < 0 return n end print(f(4), f(1))', '7 -1\n'],
+		['a new array for each call', 'local function new(x) return {x} end local a, b = 0, 0 a = new(1) b = new(2) print(a[1], b[1])', '1 2\n'],
+		['arrays as arguments', 'local function add(t, x) t[#t + 1] = x end local t = {} add(t, 4) add(t, 5) print(#t, t[1], t[2])', '2 4 5\n'],
+		['calls in indexes and items', 'local function f(x) return x + 1 end local t = {f(1), f(f(1))} t[f(0)] = f(t[f(1)]) print(t[1], t[2])', '4 3\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
 	])('functions: %s', (_, program, output) => {
 		expect(run(program, 3000)).toEqual({ source: program.padEnd(3000), output });
@@ -98,7 +110,21 @@ describe('errors', () => {
 		['break out of a function', 'local function f() break end while true do f() end', ERRORS.syntax],
 		['recursion inside a loop', 'local function f(n) for i=1,2 do f(n) end end f(1)', ERRORS.reentry],
 		['too many arguments', 'local function f(a) end f(1, 2, 3, 4)', ERRORS.arguments],
-		['tables', 'local t = {}', ERRORS.unsupported],
+		['comparing a joined string', 'print("a" .. 1 == 2)', ERRORS.concat],
+		['fields', 'local t = {} t.x = 1', ERRORS.unsupported],
+		['keys in a table', 'local t = {x = 1}', ERRORS.syntax],
+		['a gap in an array', 'local t = {1} t[3] = 1', ERRORS.gap],
+		['removing an item that is not the last', 'local t = {1, 2} t[1] = nil', ERRORS.gap],
+		['nil in an array', 'local t = {1, nil, 3}', ERRORS.gap],
+		['a string as a key', 'local t = {} t["a"] = 1', ERRORS.gap],
+		['an array with too many items', 'local t = {} for i = 1, 25 do t[i] = i end', ERRORS.full],
+		['an array that runs into the next one', 'local t, u = {}, {} for i = 1, 7 do t[i] = i end', ERRORS.full],
+		['too many arrays', 'for i = 1, 5 do local t = {} end', ERRORS.full],
+		['indexing something else', 'local x = 1 print(x[1])', ERRORS.index],
+		['the length of something else', 'print(#nope)', ERRORS.index],
+		['printing an array', 'print({})', ERRORS.array],
+		['swapping items without a value for each', 'local t = {1, 2} t[1], t[2] = 3', ERRORS.syntax],
+		['calling a function while swapping items', 'local function f() return 1 end local t = {1, 2} t[1], t[2] = 3, f()', ERRORS.calls],
 		['too many names', 'local a = 1 b = 1 c = 1 d = 1 e = 1 f = 1 g = 1 h = 1 i = 1 j = 1 k = 1', ERRORS.variables],
 		['a literal with too many digits', 'print(12345678901)', ERRORS.range],
 		['a result with too many digits', 'print(9999999999 + 1)', ERRORS.range],
@@ -150,12 +176,12 @@ describe('limits', () => {
 
 // scripts/fuzz.ts compares many more
 describe.skipIf(!hasRealLua)('random programs', () => {
-	it('do the same as in real Lua', { timeout: 60000 }, async () => {
+	it.each([0, 25, 50, 75])('do the same as in real Lua, from seed %i', { timeout: 60000 }, async (firstSeed) => {
 		const realLua = await loadRealLua();
 		const different: unknown[] = [];
 		let compared = 0;
-		for (let seed = 0; seed < 100; seed++) {
-			const program = randomProgram(seed, seed % 2 === 1);
+		for (let seed = firstSeed; seed < firstSeed + 25; seed++) {
+			const program = randomProgram(seed, { hasFunction: seed % 2 === 1, hasArrays: seed % 4 > 1 });
 			const font = run(program);
 			if (font.error && UNFINISHED.has(font.error)) {
 				continue;
@@ -167,6 +193,6 @@ describe.skipIf(!hasRealLua)('random programs', () => {
 			}
 		}
 		expect(different).toEqual([]);
-		expect(compared).toBeGreaterThan(80);
+		expect(compared).toBeGreaterThan(15);
 	});
 });
