@@ -33,7 +33,7 @@ return { fetch = function(request)
 		end
 		lines[#lines + 1] = table.concat(values, ' ') .. '\n'
 	end
-	local chunk, problem = load(request:text(), 'program', 't', { print = print })
+	local chunk, problem = load(request:text(), 'program', 't', { print = print, ipairs = ipairs, pairs = pairs, table = table })
 	local ok = false
 	if chunk then
 		ok, problem = pcall(chunk)

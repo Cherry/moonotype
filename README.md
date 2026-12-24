@@ -6,7 +6,7 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (221 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (248 KiB).
 
 ## Using it
 
@@ -35,6 +35,7 @@ A small part of Lua:
 - calls with one string and no parentheses, like `print "hi"`
 - functions with up to 3 arguments and one return value, which can call themselves
 - arrays: `{1, 2, 3}`, `t[i]`, `t[i] = v`, `#t`, arrays in arrays, and swaps like `t[i], t[j] = t[j], t[i]`
+- `for i, v in ipairs(t)`, the same with `pairs`, and `table.insert(t, v)`
 - comments, and `--[[ block comments ]]`, which can go in the middle of the line
 
 There are no tables with other keys, floats, closures or `goto`. Using one is an error.
@@ -42,7 +43,7 @@ There are no tables with other keys, floats, closures or `goto`. Using one is an
 Where it differs from real Lua:
 
 - Numbers can have 10 digits. Going past that is a `number too big` error.
-- A program can use 10 names and 20 strings, and nest blocks 5 deep, or 4 deep in a function.
+- A program can use 12 names and 20 strings, and nest blocks 5 deep, or 4 deep in a function.
 - Each name is one variable for the whole program, so an inner `local` with the same name overwrites the outer one, and a loop variable outlives its loop.
 - Functions are defined at the top level with `function f(a, b)` or `local function f(a, b)`, and are not values. Only their parameters are separate for each call.
 - Recursion goes about 10 calls deep before `stack overflow`, and a function cannot call itself from inside its own loop.
@@ -50,7 +51,8 @@ Where it differs from real Lua:
 - A call that returns nothing prints `nil`.
 - All arrays share room for 24 items, given out 6 at a time. An array takes the next 6 when it grows, so it can only do that while nothing else has them. An array that is no longer used keeps its room. Running out is a `no room left for arrays` error.
 - Arrays start at 1 and cannot have gaps: only the item after the last can be added, and only the last can be set to `nil`.
-- `#` only works on arrays. Arrays cannot be printed, and there is no `table` library.
+- `#` only works on arrays. Arrays cannot be printed.
+- `ipairs` and `pairs` only work in the header of a `for`, and both go through an array in order. `table.insert` only adds to the end, and is the only function from the `table` library.
 - `print` puts a space between values, not a tab, and prints each one as it goes. If a later one fails, the earlier ones have already appeared.
 - Syntax errors other than mismatched blocks and unfinished block comments appear when the program reaches them.
 - Strings can be printed, stored and compared for equality when they are the same literal. Comparing two different literals is an error, and so is arithmetic on a string.
