@@ -6,6 +6,7 @@ import path from 'node:path';
 import wawoff from 'wawoff2';
 
 import { buildFont } from '../src/build.ts';
+import { HEADER_LIMIT } from '../src/otl.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dist = path.join(root, 'dist');
@@ -32,3 +33,10 @@ if (hashedPage === page) {
 fs.writeFileSync(pageFile, hashedPage);
 
 console.log({ ...stats, 'ttf KiB': Math.round(bytes.length / 1024), 'woff2 KiB': Math.round(compressed.length / 1024) });
+
+// the build fails once they are full, so this leaves time to make room
+const HEADER_WARNING = 0.9;
+const headersUsed = stats.headerBytes / HEADER_LIMIT;
+if (headersUsed > HEADER_WARNING) {
+	console.warn(`Lookup headers use ${Math.round(headersUsed * 100)}% of the space there is for them.`);
+}
