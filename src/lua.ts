@@ -20,7 +20,7 @@
  *
  *     start, output, HEAD, control cells, [columns: S registers], END, cells added on demand, tokens with PC, text
  */
-import { Machine } from './machine.ts';
+import { FOUND, Machine } from './machine.ts';
 
 import type { ProcRule } from './machine.ts';
 import type {
@@ -39,16 +39,23 @@ const VARIABLES = 12;
 const MAIN_DEPTH = 5;
 /** Blocks in functions have depths of their own, after those, so a loop there never shares memory with one outside. */
 const BLOCK_DEPTH = 9;
-const STACK_DEPTH = 20;
-const CALL_DEPTH = 10;
+const STACK_DEPTH = 32;
+const CALL_DEPTH = 16;
 const TARGETS = 3;
-const STRINGS = 20;
+const STRINGS = 30;
 /** All arrays share these items, in blocks. An array starts with one block, and grows into the next if that is still free. */
 const ITEMS = 24;
 const BLOCK_ITEMS = 6;
 const ARRAYS = ITEMS / BLOCK_ITEMS;
 /** Every type is taken, so an array is a string with a number that no string has. This is the first digit of those. */
 const ARRAY_TENS = String(STRINGS / 10);
+/** Room for strings made by `..`, and for how often one can be added to before it has to be copied. HarfBuzz cannot count further than about 60. */
+const TEXTS = 50;
+const CUTS = 40;
+/** The second digit of a joined string is this, and then one more for every ten cuts. */
+const JOINED_TENS = 4;
+/** The second digit of a string that has already been printed. */
+const PRINTED_TENS = '9';
 /**
  * HarfBuzz abandons a rule once the lookups it calls have added about 60 glyphs, and each printed character adds one. So
  * running is split into passes that each get a new allowance. Early passes are short because output only gets out of the
@@ -60,12 +67,25 @@ const TEXT_PASSES = 64;
 /** Spare glyphs to delete whenever memory grows, so that the growth does not count towards that allowance either. */
 const SPARES = 96;
 const SPARES_USED = 8;
+/** Enough for a whole stack. */
+const MOST_SPARES_USED = 5;
+/** Deep calls and arrays make every column of memory taller, so some of their cells come with more spares. */
+const CELLS_PER_SUPPLY = 4;
+/** Memory can grow by 8 columns before used spares come back, so this is 8 for each cell. */
+const SPARES_SUPPLIED = 32;
 /** How many tokens are moved out of the text before going back to the start of the line. */
 const GATHERED_PER_TRIP = 8;
 /** Output wraps after this many characters. */
 export const PAGE_WIDTH = 80;
 
+/** Tabs go to the next multiple of this many characters. */
+const TAB_WIDTH = 8;
+
 export const CHARACTERS = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(32 + index));
+/** What a backslash and the character after it stand for. */
+const ESCAPES: Record<string, string> = { 'n': '\n', 't': '\t', '"': '"', '\'': '\'', '\\': '\\' };
+/** Everything that can be in a string, in the order that Lua sorts it. */
+const TEXT_CHARACTERS = ['\t', '\n', ...CHARACTERS];
 /** Copies of the visible characters that look the same apart from colour. `block` is for comments that can end before the line does. */
 export const VARIANTS = ['identifier', 'keyword', 'double', 'single', 'comment', 'block', 'output', 'error'] as const;
 export type Variant = typeof VARIANTS[number];
@@ -100,7 +120,15 @@ const LATER_ARGUMENTS = ['argument 2', 'argument 3'];
 const ARGUMENTS = [...CALLS, ...LATER_ARGUMENTS];
 /** On the stack inside `{}`, inside an index, and while the value for an item is evaluated. Each says which array it is for. */
 const [BUILDING, READING, FINDING, WRITING] = ['build', 'read', 'find', 'write'].map(name => Array.from({ length: ARRAYS }, (_, array) => `${name}${array}`)) as [string[], string[], string[], string[]];
-const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), ...DECIDED, ...ARGUMENTS, ...BUILDING, ...READING, ...FINDING, ...WRITING];
+/** On the stack below a call, with a value of an assignment that the function could overwrite. */
+const KEPT = ['kept0', 'kept1'];
+/** On the stack while the first argument of `math.max` or `math.min` is evaluated, and after that. */
+const FIRST_OF = ['first of max', 'first of min'];
+const EXTREMES = ['max', 'min'];
+/** Functions of Lua that take one value, by the token that calls them. */
+const FUNCTIONS: Record<string, string> = { 'math.abs(': 'abs', 'table.remove(': 'remove', 'tostring(': 'tostring', 'type(': 'type' };
+const EXTREME_FUNCTIONS: Record<string, string> = { 'math.max(': 'first of max', 'math.min(': 'first of min' };
+const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), ...DECIDED, ...ARGUMENTS, ...KEPT, ...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS), ...BUILDING, ...READING, ...FINDING, ...WRITING];
 /** Operators that can skip the stack when a single value follows them. */
 const DIRECT = BINARY.filter(op => op !== '..');
 /** The ones that are joined with that value into one token. */
@@ -111,7 +139,6 @@ const VALUE_ERRORS: Record<string, string> = {
 	arithmetic: 'arithmetic on a non-number',
 	comparison: 'cannot compare these values',
 	division: 'attempt to divide by zero',
-	strings: 'cannot compare strings',
 };
 export const ERRORS: Record<string, string> = {
 	...VALUE_ERRORS,
@@ -122,11 +149,15 @@ export const ERRORS: Record<string, string> = {
 	call: 'attempt to call a nil value',
 	calls: 'cannot call a function here',
 	arguments: 'too many arguments',
+	values: 'too many values',
 	reentry: 'a loop cannot run inside itself',
 	variables: 'too many variables',
-	concat: '.. only joins strings and numbers in print',
+	concat: '.. only joins strings and numbers',
+	compared: 'cannot compare what print is joining',
+	texts: 'no room left for strings',
 	range: 'number too big',
 	index: 'this only works on an array',
+	length: 'this only works on a string or an array',
 	gap: 'arrays cannot have gaps',
 	full: 'no room left for arrays',
 	array: 'cannot print an array',
@@ -135,7 +166,7 @@ export const ERRORS: Record<string, string> = {
 };
 /** Shown by HarfBuzz giving up, so it is drawn by a glyph instead of printed. */
 export const OUT_OF_FUEL = 'out of fuel';
-/** Ten types, so that a type can live in the same kind of cell as a digit. `int` and `neg` are the two signs. */
+/** At most ten types, so that a type can live in the same kind of cell as a digit. `int` and `neg` are the two signs. */
 const TYPES = ['nil', 'int', 'neg', 'false', 'true', 'str', ...Object.keys(VALUE_ERRORS)];
 const FALSY = ['nil', 'false'];
 
@@ -146,7 +177,7 @@ const BLOCK_WORDS = [...NESTED_WORDS, 'function'];
 /** What `do` and `end` become when they belong to a loop. */
 const LOOP_DOS = new Set(['whiledo', 'fordo']);
 const LOOP_ENDS = ['endwhile', 'endfor'];
-const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return', 'in', 'ipairs(', 'table.insert('];
+const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return', 'in', 'ipairs(', 'table.insert(', ...Object.keys(FUNCTIONS), ...Object.keys(EXTREME_FUNCTIONS)];
 /** Arrays have no other keys, and Lua does not say which order `pairs` goes in. */
 const ALIASES: Record<string, string> = { 'pairs(': 'ipairs(' };
 const UNNESTED_WORDS = [...PLAIN_WORDS, ...Object.keys(ALIASES)];
@@ -159,23 +190,65 @@ export function rarity(name: string): number {
 	return (name.match(/\d+/g) ?? []).reduce((product, digits) => product * (Number(digits) + 1), 1);
 }
 
-/** HarfBuzz tries the rules of a lookup one by one, so in a long list the common ones should come early. */
-function commonFirst(names: string[]): string[] {
-	return names.toSorted((first, second) => rarity(first) - rarity(second));
+const range = (count: number): number[] => Array.from({ length: count }, (_, index) => index);
+
+/** Tokens up to this rarity have a rule of their own wherever there is one for each token. */
+const COMMON_TOKEN_RARITY = 4;
+
+/**
+ * HarfBuzz tries the rules of a lookup one by one, and there are thousands of tokens. So only the common ones get a rule
+ * each, and the others are looked up by their row in a grid and then by their column.
+ */
+function splitTokens(names: string[], size: number): { common: string[]; rows: string[][]; columns: string[][]; } {
+	const isCommon = (name: string): boolean => rarity(name) <= COMMON_TOKEN_RARITY;
+	const rare = names.entries().filter(([, name]) => !isCommon(name)).toArray();
+	const group = (place: (index: number) => number): string[][] => range(size).map(at => rare.filter(([index]) => place(index) === at).map(([, name]) => name));
+	return {
+		common: names.filter(name => isCommon(name)).toSorted((first, second) => rarity(first) - rarity(second)),
+		rows: group(index => Math.floor(index / size)),
+		columns: group(index => index % size),
+	};
 }
 
-const range = (count: number): number[] => Array.from({ length: count }, (_, index) => index);
 const numbered = (name: string, count: number): string[] => range(count).map(index => `${name}${index}`);
 /** A value is one cell per column: its type, then its digits from the lowest up. */
 const DIGIT_COLUMNS = range(DIGITS).map(String);
 const COLUMNS = ['type', ...DIGIT_COLUMNS];
 const QUOTES = { double: '"', single: '\'' } as const;
+/** The second digits that say that a string was joined. */
+const JOINED_DIGITS = range((CUTS / 10) + 1).map(tens => String(JOINED_TENS + tens));
+/** What a joined string can have in it besides strings of the program: numbers, and the names of values and types. */
+const PIECE_CHARACTERS = [...new Set(['0123456789-', 'nil', 'true', 'false', 'number', 'string', 'boolean', 'table'].join(''))];
 /** Where a sweep across the digits leaves its result: a carry, or how two numbers compare. */
 const RESULT = 'RESULT';
 const EQUAL = '0';
 const LESS = '1';
 const GREATER = '2';
 const NON_ZERO = range(10).slice(1).map(String);
+/** The second digit of the number of a string in the program. */
+const LITERAL_TENS = range(STRINGS / 10).map(String);
+
+/** Walks along the text of a string in the program. Its glyph says which character it has just passed. */
+interface TextCursor {
+	begin: number;
+	end: number;
+	at: Map<string, number>;
+	all: number[];
+	move: Lookup;
+}
+
+/** Walks along the pieces of a joined string. */
+interface Reader {
+	begin: number;
+	end: number;
+	at: number[];
+	all: number[];
+	/** Where the string ends. */
+	stop: number;
+	advance: Lookup;
+	/** Puts it at the first piece of the string in a register. */
+	read: (register: string) => Lookup;
+}
 
 /** Text that one glyph draws, in parts that can have different colours. */
 export type Drawing = { text: string; variant?: Variant; }[];
@@ -191,6 +264,8 @@ export interface Program {
 	outOfFuel: number[];
 	/** Glyphs that move the pen back this many characters. */
 	returns: Map<number, number>;
+	/** Glyphs that are as wide as this many characters. */
+	tabs: Map<number, number>;
 	/** The same, but these also move it down a line. */
 	newlines: Map<number, number>;
 }
@@ -206,7 +281,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const returns = rowWidths.map(width => machine.glyph(`return ${width}`));
 	// the same as a newline at the end of a full row, but not part of what the program printed
 	const wrap = machine.glyph('wrap');
+	const tabWidths = range(TAB_WIDTH).map(index => index + 1);
+	const tabs = tabWidths.map(() => machine.glyph('output \t'));
 	const plain = (char: string): number => characters.get(char)!;
+	const variantOf = (variant: Variant, char: string): number => variants[variant].get(char)!;
 
 	const replace = (name: string, entries: Iterable<[number, number[]]>): Lookup => {
 		const substitution: Substitution = new Map(entries);
@@ -272,6 +350,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return [name, glyph];
 	}));
 
+	/** Characters after a backslash get glyphs of their own, so that a quote there does not end the string. */
+	const escaped = (['double', 'single'] as const).map((variant) => {
+		const glyphs = new Map(Object.keys(ESCAPES).map((char) => {
+			const glyph = machine.glyph(`${variant} ${char}`);
+			drawings.set(glyph, [{ text: char, variant }]);
+			return [char, glyph];
+		}));
+		return { variant, lead: variantOf(variant, '\\'), glyphs };
+	});
+	const escapedGlyphs = escaped.flatMap(({ glyphs }) => glyphs.values().toArray());
 	const undecidedBlocks = new Map([...BLOCK_WORDS, 'eof'].map(word => [word, machine.mark(`undecided ${word}`)]));
 	const undecidedString = machine.mark('undecided string');
 	/** A name of one letter, which is quicker to look up than a longer one. */
@@ -330,6 +418,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const tokens = new Map(tokenNames.map(name => [name, machine.mark(`token ${name}`)]));
 	const token = (name: string): number => tokens.get(name)!;
 	const tokensOf = (names: string[]): number[] => names.map(name => token(name));
+	const eof = token('eof');
 	/** This token, and every one that another token was joined to. */
 	const startingWith = (word: string): string[] => tokenNames.filter(name => name === word || name.startsWith(`${word} `));
 	/** This token, and every one that it was joined to. */
@@ -345,7 +434,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	/** Where to go on when the function at each level returns. */
 	const returnPoints = levels.map(level => machine.mark(`return point ${level}`));
 	const spare = machine.mark('spare');
-	const usedSpares = machine.mark('used spares');
+	/** What spares turn into when they are used, by how many times SPARES_USED it was. */
+	const usedSpares = range(MOST_SPARES_USED).map(index => machine.mark(`used spares ${index + 1}`));
 
 	// one of these is at the start of the line until the program finishes
 	const boot = machine.mark('start boot');
@@ -365,12 +455,18 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'items kept',
 		'insert',
 		'return',
+		// after the first value, and after the second
+		'return 2',
+		'return 3',
 		'print()',
 		'print',
 		'print..',
+		// what a function returned, with this many values left
+		'print 2',
+		'print 3',
 		...['if', 'while', 'until', 'start', 'limit', 'step', 'each', 'each do'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
-	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'halt'];
+	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'copy left', 'copy right', 'write', 'measure', 'take back', 'spread 2', 'spread 3', 'halt'];
 	const programPoints = ['before', ...tokenNames];
 	const control: [name: string, values: readonly string[]][] = [
 		// output goes before this
@@ -412,19 +508,23 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const lengths = numbered('LENGTH', ARRAYS);
 	machine.addCells(lengths, range(ITEMS + 1).map(String));
 	machine.addCells(['BLOCKS'], range(ARRAYS + 1).map(String));
+	machine.addCells(['TEXTS'], range(TEXTS + 1).map(String));
 	machine.addCells(['PC'], programPoints);
 
 	// A is where values end up and B is the right operand. Programs that need the others get them added to every column,
 	// because every glyph in memory costs time.
 	const items = numbered('ITEM', ITEMS);
-	const optionalRegisters = [
-		'R',
-		...numbered('STACK', STACK_DEPTH),
+	const stack = numbered('STACK', STACK_DEPTH);
+	const otherRegisters = [
 		...numbered('TEMP', TARGETS - 1),
+		// what a function returns after its first value
+		'MIDDLE',
+		'LAST',
 		...numbered('STEP', BLOCK_DEPTH),
 		...numbered('LIMIT', BLOCK_DEPTH),
 		...numbered('VAR', VARIABLES),
 	];
+	const optionalRegisters = ['R', ...stack, ...otherRegisters];
 	// items go last, so that nothing else has to look past them within a column
 	const lastRegisters = ['B', ...items];
 	const registers = [...optionalRegisters, 'A', ...lastRegisters];
@@ -444,7 +544,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.addCells(sweepCells, range(10).map(String));
 	machine.addGroup(RESULT, ends);
 	const heapCells = [...lengths, 'BLOCKS'];
-	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', ...heapCells];
+	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', 'TEXTS', ...heapCells];
 	machine.layout([
 		...control.map(([name]) => name),
 		targets[0]!,
@@ -464,6 +564,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const setType = (name: string, register = 'A'): Record<string, string> => {
 		return { [type(register)]: typed(name)[0]! };
 	};
+	const twoDigits = (value: number, register = 'A'): Record<string, string> => {
+		return { [`${register}.0`]: String(value % 10), [`${register}.1`]: String(Math.floor(value / 10)) };
+	};
 	const typeOfA = type('A');
 	const typeOfB = type('B');
 	const INT = typed('int');
@@ -473,6 +576,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		.toArray();
 
 	const head = [machine.head];
+	const operand = { MODE: 'operand' };
+	const operator = { MODE: 'operator' };
 	const seeing = (names: string[]): number[] => names.flatMap(name => machine.cell(name).glyphs);
 	const pc = seeing(['PC']);
 	const pcAt = (name: string): number => machine.valueGlyphs('PC', name)[0]!;
@@ -508,6 +613,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const pendingNewlines = rowWidths.map(width => machine.glyph(`pending newline ${width}`));
 	const pendingReturns = rowWidths.map(width => machine.glyph(`pending return ${width}`));
 	const pendingWrap = machine.glyph('pending wrap');
+	const pendingTab = machine.glyph('pending tab');
+	const pendingTabs = tabWidths.map(width => machine.glyph(`pending tab ${width}`));
 	const pendingNewline = pendingNewlines[0]!;
 	// a printed string stays like this until the program finishes, which keeps printing quick and output short
 	const references = strings.map(name => machine.mark(`reference ${name}`));
@@ -563,9 +670,19 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ back: [separator, functionEnd], input: [pc, passable], actions: pass },
 		{ input: [pc], actions: [[0, advance]] },
 	]);
-	const next = machine.proc('next', commonFirst(programPoints).map((point) => {
-		return { when: { PC: point }, set: { TOKEN: point }, at: { PC: move } };
+	const tokenGrid = machine.grid('TOKEN');
+	const nextTokens = splitTokens(programPoints, tokenGrid.size);
+	const nextInRow = raw('next in row', [machine.head, ...tokenGrid.rows, ...pc], nextTokens.columns.map((points, column): Rule => {
+		return { input: [head, tokenGrid.rows, machine.valueGlyphs('PC', points)], actions: [[1, tokenGrid.toColumn(column)], [2, move]] };
 	}));
+	const next = machine.proc('next', [
+		...nextTokens.common.map((point): ProcRule => {
+			return { when: { PC: point }, set: { TOKEN: point }, at: { PC: move } };
+		}),
+		...nextTokens.rows.map((points, row): ProcRule => {
+			return { when: { PC: points }, at: { TOKEN: tokenGrid.toRow(row) }, call: [nextInRow] };
+		}),
+	]);
 	/** Moves forward to one of `stops`, or to whatever comes after one of `lasts`. */
 	const seek = (name: string, stops: string[], lasts: string[]): Lookup => {
 		const past = replace(`past ${name}`, tokensOf(lasts).map(glyph => [glyph, [glyph, pcAt('before')]]));
@@ -676,17 +793,28 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		const insert = insertAfter(register, cellsOf(before), cell => cell.replace(before, () => register));
 		return raw(`insert ${register} in column`, [...columnStart, ...cells], [{ input: [columnStart, cells], actions: [[1, insert]] }]);
 	});
+	const every = (count: number, first: number, names: string[]): string[] => names.filter((_, index) => index % count === first);
+	const supplied = new Set([stack, items].flatMap(names => every(CELLS_PER_SUPPLY, CELLS_PER_SUPPLY - 1, names)));
+	const supplySpares = raw('supply spares', [machine.head, eof], [
+		{ input: [head, [eof]], actions: [[1, replace('more spares', [[eof, [eof, ...range(SPARES_SUPPLIED).map(() => spare)]]])]] },
+	]);
 	/** Adds a cell or register unless it is already there. */
 	const allocate = memo((name: string) => {
 		const add = isOptional(name)
 			// downward, because each insertion moves the columns above it
 			? sweepWith(`add ${name}`, insertRegister(name), 'type', true)
 			: machine.proc(`add ${name}`, [{ at: { [RESULT]: insertAfter(name, ends, () => name) } }]);
-		return machine.proc(`allocate ${name}`, [{ when: isPresent(name) }, { call: [add] }]);
+		return machine.proc(`allocate ${name}`, [{ when: isPresent(name) }, { call: supplied.has(name) ? [add, supplySpares] : [add] }]);
 	});
 
-	const joinSpares: Lookup = { name: 'join spares', join: [[range(SPARES_USED).map(() => spare), usedSpares]] };
-	const useSpares = memo((times: number) => raw(`use spares ${times}`, [machine.head, spare], [{ input: [head, [spare]], actions: range(times).map(() => [1, joinSpares]) }]));
+	/** Deletes as many spares as it can, up to SPARES_USED times this. */
+	const useSpares = memo((times: number) => raw(`use spares ${times}`, [machine.head, spare], [{
+		input: [head, [spare]],
+		actions: [[1, {
+			name: `join spares ${times}`,
+			join: usedSpares.slice(0, times).map((glyph, index): [number[], number] => [range(SPARES_USED * (index + 1)).map(() => spare), glyph]).toReversed(),
+		}]],
+	}]));
 	// The new column's S keeps what was carried into it until everything else is in place, which also tells it apart.
 	const newStart = cellsOf('S', DIGIT_COLUMNS).flatMap(name => machine.valueGlyphs(name, NON_ZERO));
 	const atNewStart = (name: string, lookup: Lookup): Lookup => raw(name, [machine.head, ...newStart], [{ input: [head, newStart], actions: [[1, lookup]] }]);
@@ -698,18 +826,28 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const widenRegister = (register: string): Lookup => raw(`widen ${register}`, [...columnStart, ...seeing(cellsOf(register))], [
 		{ back: [seeing(cellsOf(register))], input: [newStart], actions: [[0, insertRegister(register)]] },
 	]);
+	/** Uses spares once for each of these registers that is there, on top of how often it always does. */
+	const sparesFor = (name: string, signs: string[], always: number): Lookup => {
+		// this counts them, because which one comes first depends on when each was added
+		const signGlyphs = signs.flatMap(sign => machine.cell(type(sign)).glyphs);
+		return raw(`spares for ${name}`, [machine.head, ...signGlyphs, ...columnEnd], range(signs.length + 1).toReversed().map((count): Rule => {
+			const times = always + count;
+			return { input: [head, ...range(count).map(() => signGlyphs)], actions: times > 0 ? [[0, useSpares(times)]] : [] };
+		}));
+	};
+	// a column can have more registers than HarfBuzz lets one rule add
+	const fillColumn = (name: string, registers: string[]): Lookup => atNewStart(`fill ${name}`, raw(`widen ${name}`, newStart, [
+		{ input: [newStart], actions: inOrder(registers.map(register => widenRegister(register))) },
+	]));
 	const addColumn = [
 		machine.proc('add column', [{ at: { [RESULT]: newColumn } }]),
 		// each one goes right after S, so the last register in memory goes first
-		atNewStart('fill new column', raw('widen registers', newStart, [{ input: [newStart], actions: inOrder([...lastRegisters, ...optionalRegisters.toReversed()].map(register => widenRegister(register))) }])),
+		fillColumn('other registers', [...lastRegisters, ...otherRegisters.toReversed()]),
 		// more registers make a taller column, and these are good signs of having many
-		machine.proc('spares for stack', [
-			...['STACK17', 'STACK12', 'STACK7', 'STACK2'].map((sign, index): ProcRule => {
-				return { when: isPresent(sign), call: [useSpares(5 - index)] };
-			}),
-			{ call: [useSpares(1)] },
-		]),
-		...['VAR5', 'LIMIT2', 'LIMIT6'].map(sign => machine.proc(`more spares for ${sign}`, [{ when: isPresent(sign), call: [useSpares(1)] }])),
+		sparesFor('items', every(SPARES_USED, 5, items), 0),
+		sparesFor('variables', ['VAR5', 'LIMIT2', 'LIMIT6'], 0),
+		fillColumn('stack', ['R', ...stack].toReversed()),
+		sparesFor('stack', every(SPARES_USED, 5, stack), 1),
 	];
 	/** Adds a column, with the digit in RESULT going to this register. */
 	const widen = (name: string, settled: Lookup): Lookup => machine.proc(`widen for ${name}`, [
@@ -975,6 +1113,201 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 	]));
 
+	// ---- text of strings --------------------------------------------------------------------------------------------
+
+	// The text of a string stays in the program, so whatever needs it sends a cursor there, which walks along it.
+	const plainText = (['double', 'single'] as const).flatMap(variant => CHARACTERS
+		.filter(char => char !== QUOTES[variant] && char !== '\\')
+		.map(char => [char, variantOf(variant, char)] as const));
+	const escapedText = escaped.flatMap(({ glyphs }) => glyphs.entries().map(([char, glyph]) => [ESCAPES[char]!, glyph] as const).toArray());
+	const makeTextCursor = (name: string): TextCursor => {
+		const [begin, end] = [machine.mark(`${name} start`), machine.mark(`${name} end`)];
+		const at = new Map(TEXT_CHARACTERS.map(char => [char, machine.mark(`${name} ${char}`)]));
+		const all = [begin, end, ...at.values()];
+		const place = replace(`place ${name}`, [...plainText, ...escapedText].map(([char, glyph]) => [glyph, [glyph, at.get(char)!]]));
+		const moveOn = raw(`move ${name}`, all, [
+			{ input: [all, escaped.map(({ lead }) => lead), escapedGlyphs], actions: [[2, place], [0, remove]] },
+			{ input: [all, plainText.map(([, glyph]) => glyph)], actions: [[1, place], [0, remove]] },
+			{ input: [all], actions: [[0, replace(`end ${name}`, all.map(glyph => [glyph, [end]]))]] },
+		]);
+		return { begin, end, at, all, move: { ...moveOn, seesText: true } };
+	};
+	const [firstCursor, secondCursor] = [makeTextCursor('cursor'), makeTextCursor('second cursor')];
+	/** Puts a cursor at the start of the string whose number is in a register. */
+	const findText = (register: string, { begin }: TextCursor): Lookup => {
+		const place = replace(`cursor for ${register}`, textStarts.map(glyph => [glyph, [glyph, begin]]));
+		return raw(
+			`find text of ${register}`,
+			[machine.head, ...seeing([`${register}.0`, `${register}.1`]), ...textStarts],
+			strings.map((_, index): Rule => {
+				const number = Object.entries(twoDigits(index, register)).map(([cell, value]) => machine.valueGlyphs(cell, value));
+				// strings have their numbers in the order that they are in the program
+				const before = range(index).map(() => textStarts);
+				return { input: [head, ...number, ...before, [textStarts[index]!]], actions: [[3 + index, place]] };
+			}),
+		);
+	};
+	const walking = machine.valueGlyphs(STARTED, YES);
+	/** Repeats a step for as long as STARTED says so. */
+	const whileWalking = (name: string, step: Lookup): Lookup => {
+		let loop = step;
+		for (const level of range(3)) {
+			const inner = loop;
+			loop = machine.proc(`${name} ${level}`, [{ when: { [STARTED]: YES }, call: range(8).map(() => inner) }]);
+		}
+		return loop;
+	};
+	const textOrder = ({ end, at }: TextCursor): number[] => [end, ...TEXT_CHARACTERS.map(char => at.get(char)!)];
+	// Joined strings are kept in buffers after the tokens. A buffer is a row of pieces, which are strings of the program
+	// and single characters, with a cut after each string that ends there. The value is the number of the buffer and that of
+	// the cut. So adding to a string that nothing was added to yet only takes new pieces and a cut, and the old one stays.
+	const pieceNames = [...strings, ...PIECE_CHARACTERS];
+	const pieces = pieceNames.map(name => machine.mark(`piece ${name}`));
+	const bufferStart = machine.mark('buffer start');
+	const buffersEnd = machine.mark('buffers end');
+	const cut = machine.mark('cut');
+	const isJoined = (register: string): Record<string, string | string[]> => {
+		return { [type(register)]: typed('str'), [`${register}.1`]: JOINED_DIGITS };
+	};
+	const isText = (register: string): Record<string, string | string[]> => {
+		return { [type(register)]: typed('str'), [`${register}.1`]: [...LITERAL_TENS, ...JOINED_DIGITS] };
+	};
+	/** Walks along the pieces of a joined string. Its glyph says which piece it is at. */
+	const makeReader = (name: string): Reader => {
+		const [begin, end, stop] = [machine.mark(`${name} start`), machine.mark(`${name} end`), machine.mark(`stop of ${name}`)];
+		const at = pieceNames.map(piece => machine.mark(`${name} at ${piece}`));
+		const all = [begin, end, ...at];
+		const advanceReader = raw(`advance ${name}`, [...all, ...pieces, stop], [
+			{ input: [all, pieces], actions: [[1, replace(`place ${name}`, pieces.map((glyph, index) => [glyph, [glyph, at[index]!]]))], [0, remove]] },
+			{ input: [all, [stop]], actions: [[0, replace(`end ${name}`, all.map(glyph => [glyph, [end]]))]] },
+		]);
+		// It first turns into the number of the cut, because the cuts of other buffers are in the way of seeing both.
+		const ones = range(10).map(value => machine.mark(`${name} for ${value}`));
+		const cuts = range(CUTS + 1).map(count => machine.mark(`${name} for cut ${count}`));
+		const placeOnes = ones.map((glyph, value) => replace(`${name} ones ${value}`, [[begin, [glyph]]]));
+		const placeTens = JOINED_DIGITS.map((_, tens) => replace(`${name} tens ${tens}`, ones.flatMap((glyph, value): [number, number[]][] => {
+			const count = (10 * tens) + value;
+			return count > CUTS ? [] : [[glyph, [cuts[count]!]]];
+		})));
+		const placeStop = replace(`place stop of ${name}`, [[cut, [cut, stop]]]);
+		const restart = replace(`restart ${name}`, cuts.map(glyph => [glyph, [begin]]));
+		const findCut = raw(`find cut for ${name}`, [...cuts, cut], range(CUTS).map((index): Rule => {
+			return { input: [[cuts[index + 1]!], ...range(index + 1).map(() => [cut])], actions: [[index + 1, placeStop], [0, restart]] };
+		}));
+		const placeStart = replace(`${name} in buffer`, [[bufferStart, [bufferStart, begin]]]);
+		const read = memo((register: string) => {
+			const [low, tens, buffer, tenBuffers] = range(4).map(column => `${register}.${column}`) as [string, string, string, string];
+			const atBuffer = (index: number, digits: GlyphSet[]): Rule => {
+				return { input: [head, ...digits, ...range(index + 1).map(() => [bufferStart])], actions: [[digits.length + index + 1, placeStart]] };
+			};
+			return sequence(`${name} to ${register}`, [
+				raw(`find buffer of ${register}`, [machine.head, ...seeing([buffer, tenBuffers]), bufferStart], range(TEXTS).flatMap((index): Rule[] => {
+					const digits = [machine.valueGlyphs(buffer, String(index % 10)), machine.valueGlyphs(tenBuffers, String(Math.floor(index / 10)))];
+					// there is only a column for tens once something needed it
+					return [atBuffer(index, digits), ...(index < 10 ? [atBuffer(index, digits.slice(0, 1))] : [])];
+				})),
+				raw(`${name} ones of ${register}`, [machine.head, ...seeing([low]), begin], placeOnes.map((lookup, value): Rule => {
+					return { input: [head, machine.valueGlyphs(low, String(value)), [begin]], actions: [[2, lookup]] };
+				})),
+				raw(`${name} tens of ${register}`, [machine.head, ...seeing([tens]), ...ones], placeTens.map((lookup, index): Rule => {
+					return { input: [head, machine.valueGlyphs(tens, JOINED_DIGITS[index]!), ones], actions: [[2, lookup]] };
+				})),
+				raw(`${name} at cut`, [machine.head, ...cuts], [{ input: [head, cuts], actions: [[1, findCut]] }]),
+				raw(`first piece for ${name}`, [machine.head, begin], [{ input: [head, [begin]], actions: [[1, advanceReader]] }]),
+			]);
+		});
+		return { begin, end, at, all, stop, advance: advanceReader, read };
+	};
+	const [reader, secondReader] = [makeReader('reader'), makeReader('second reader')];
+
+	/** What the nearer cursor turns into once the order is known. */
+	const outcomes = new Map([EQUAL, LESS, GREATER].map(result => [result, machine.mark(`outcome ${result}`)]));
+	const cursorPairs = [
+		{ near: firstCursor, far: secondCursor, less: LESS, greater: GREATER },
+		{ near: secondCursor, far: firstCursor, less: GREATER, greater: LESS },
+	];
+	// this starts at a cursor and not at HEAD, because every rule that is tried has to look past the whole program from there
+	const compareAtCursor = raw('compare at cursor', [...firstCursor.all, ...secondCursor.all], cursorPairs.flatMap(({ near, far, less, greater }): Rule[] => {
+		const [nearer, further] = [textOrder(near), textOrder(far)];
+		const settleOn = (result: string): Rule['actions'] => [[1, remove], [0, replace(`outcome ${result}`, nearer.map(glyph => [glyph, [outcomes.get(result)!]]))]];
+		return [
+			...TEXT_CHARACTERS.map((char): Rule => {
+				return { input: [[near.at.get(char)!], [far.at.get(char)!]], actions: [[1, far.move], [0, near.move]] };
+			}),
+			{ input: [[near.end], [far.end]], actions: settleOn(EQUAL) },
+			...nearer.slice(0, -1).map((glyph, index): Rule => {
+				return { input: [[glyph], further.slice(index + 1)], actions: settleOn(less) };
+			}),
+			{ input: [nearer, further], actions: settleOn(greater) },
+		];
+	}));
+	const compareCharacters = raw('compare characters', [machine.head, ...walking, ...columnEnd, ...firstCursor.all, ...secondCursor.all, ...outcomes.values()], [
+		{ input: [head, walking, columnEnd, [...firstCursor.all, ...secondCursor.all]], actions: [[3, compareAtCursor]] },
+		...outcomes.entries().map(([result, glyph]): Rule => {
+			return { input: [head, walking, columnEnd, [glyph]], actions: [[3, remove], [2, machine.setter(Number(result))], [1, machine.setter(0)]] };
+		}),
+	]);
+	const leaveStart = (cursor: TextCursor): Lookup => raw('leave start of text', [machine.head, cursor.begin], [{ input: [head, [cursor.begin]], actions: [[1, cursor.move]] }]);
+	/** How one side of a comparison gets its characters. A joined string sends its cursor to one piece after the other. */
+	const makeSide = (register: string, cursor: TextCursor, { end, at, all, stop, advance: advanceReader, read }: Reader): { open: Lookup; refill: Lookup; close: Lookup; } => {
+		const place = replace(`cursor in piece of ${register}`, textStarts.map(glyph => [glyph, [glyph, cursor.begin]]));
+		const refill: Lookup = { name: `refill ${register}` };
+		const startPiece = raw(`start piece of ${register}`, [machine.head, end, ...at, ...textStarts], [
+			...at.map((glyph, index): Rule => {
+				if (index < STRINGS) {
+					// the string can be empty, and then the next piece has to follow
+					return { input: [head, [glyph], ...range(index).map(() => textStarts), [textStarts[index]!]], actions: [[2 + index, place], [0, leaveStart(cursor)], [0, refill]] };
+				}
+				return { input: [head, [glyph]], actions: [[1, replace(`cursor at ${pieceNames[index]!} of ${register}`, [[glyph, [glyph, cursor.at.get(pieceNames[index]!)!]]])]] };
+			}),
+			{ input: [head, [end]], actions: [[1, replace(`cursor at end of ${register}`, [[end, [end, cursor.end]]])]] },
+		]);
+		refill.filter = [machine.head, ...all, cursor.end];
+		refill.rules = [{ input: [head, at, [cursor.end]], actions: [[2, remove], [1, advanceReader], [0, startPiece]] }];
+		return {
+			refill,
+			open: machine.proc(`open ${register}`, [
+				{ when: isJoined(register), call: [read(register), startPiece] },
+				{ call: [findText(register, cursor), leaveStart(cursor)] },
+			]),
+			close: machine.proc(`close ${register}`, [{
+				when: isJoined(register),
+				call: [raw(`remove reader of ${register}`, [machine.head, ...all, stop], [{ input: [head, all, [stop]], actions: [[2, remove], [1, remove]] }])],
+			}]),
+		};
+	};
+	const sides = [makeSide('A', firstCursor, reader), makeSide('B', secondCursor, secondReader)];
+	const refillBoth = sides.map(({ refill }) => refill);
+	const comparing = (register: string): Record<string, string | string[]> => {
+		return { [type(register)]: typed('str'), [`${register}.1`]: LITERAL_TENS };
+	};
+	/** Compares two strings, and leaves the result where `compare` does. */
+	const compareText = sequence('compare text', [compare('A,B'), machine.proc('compare different strings', [
+		{ when: { [RESULT]: EQUAL } },
+		{
+			set: { [RESULT]: EQUAL, [STARTED]: YES },
+			call: [
+				...sides.map(({ open }) => open),
+				machine.proc('compare by kind', [
+					{ when: { ...comparing('A'), ...comparing('B') }, call: [whileWalking('compare text', compareCharacters)] },
+					{ call: [whileWalking('compare joined text', sequence('compare next', [...refillBoth, compareCharacters]))] },
+				]),
+				...sides.map(({ close }) => close),
+			],
+		},
+	])]);
+	const countCharacter = raw('count character', [machine.head, ...walking, ...firstCursor.all], [
+		{ input: [head, walking, [firstCursor.end]], actions: [[2, remove], [1, machine.setter(0)]] },
+		{ input: [head, walking, firstCursor.all], actions: [[2, firstCursor.move], [0, increment('A')]] },
+	]);
+	/** Adds the number of characters from the first cursor to the end of its string to A. */
+	const countText = sequence('count characters', [
+		leaveStart(firstCursor),
+		whileWalking('count characters', countCharacter),
+	], { [STARTED]: YES });
+	const measureText = sequence('measure text', [findText('A', firstCursor), machine.proc('A := 0', [{ set: { ...setType('int'), ...twoDigits(0) } }]), countText]);
+	const startFirstCursor = replace('cursor in piece', textStarts.map(glyph => [glyph, [glyph, firstCursor.begin]]));
+
 	// ---- operators --------------------------------------------------------------------------------------------------
 
 	// The left operand and the result are in A, and the right operand is in B.
@@ -1002,8 +1335,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { [RESULT]: OUTCOMES[op]! }, set: { ...setType('true'), [RESULT]: EQUAL } },
 		{ set: { ...setType('false'), [RESULT]: EQUAL } },
 	]));
+	const areTexts = { ...isText('A'), ...isText('B') };
 	const ordering = (name: string): Lookup => machine.proc(name, [
 		{ when: { [typeOfA]: NUMBER, [typeOfB]: NUMBER }, call: [compareAB, setTruth(name)] },
+		{ when: areTexts, call: [compareText, setTruth(name)] },
 		...errorsFirst,
 		{ set: setType('comparison') },
 	]);
@@ -1014,16 +1349,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				return { when: { [typeOfA]: sign, [typeOfB]: sign }, call: [compare('A,B'), truth] };
 			}),
 			...errorsFirst,
-			{
-				when: { [typeOfA]: typed('str'), [typeOfB]: typed('str') },
-				call: [compare('A,B'), machine.proc(`strings ${name}`, [
-					{ when: { [RESULT]: EQUAL }, set: setType(same) },
-					...[typeOfA, typeOfB].map((operand): ProcRule => {
-						return { when: { [operand.replace('type', '1')]: ARRAY_TENS }, set: { ...setType(different), [RESULT]: EQUAL } };
-					}),
-					{ set: { ...setType('strings'), [RESULT]: EQUAL } },
-				])],
-			},
+			{ when: areTexts, call: [compareText, truth] },
+			{ when: { [typeOfA]: typed('str'), [typeOfB]: typed('str') }, call: [compare('A,B'), truth] },
 			...FALSY.concat('true').map((value): ProcRule => {
 				return { when: { [typeOfA]: typed(value), [typeOfB]: typed(value) }, set: setType(same) };
 			}),
@@ -1118,10 +1445,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	);
 	const digitPrinters = range(DIGITS).map(column => printDigit(column));
 	const printInteger = sequence('print integer', [byWidth('print digits', width => digitPrinters.slice(0, width).toReversed())], { [STARTED]: NO });
-	const printString = strings.map((name, index) => machine.proc(`print ${name}`, [{ at: { LINE: write(name, [references[index]!]) } }]));
-	const twoDigits = (value: number, register = 'A'): Record<string, string> => {
-		return { [`${register}.0`]: String(value % 10), [`${register}.1`]: String(Math.floor(value / 10)) };
-	};
+	const writeString = strings.map((name, index) => write(name, [references[index]!]));
+	const printString = strings.map((name, index) => machine.proc(`print ${name}`, [{ at: { LINE: writeString[index]! } }]));
 	const arrayIs = (array: number): Record<string, string | string[]> => {
 		return { [typeOfA]: typed('str'), ...twoDigits(STRINGS + array) };
 	};
@@ -1175,8 +1500,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// ---- loops ------------------------------------------------------------------------------------------------------
 
-	const operand = { MODE: 'operand' };
-	const operator = { MODE: 'operator' };
 	const statement = { MODE: 'statement' };
 	const syntaxError: ProcRule = { call: [raise('syntax')] };
 
@@ -1250,7 +1573,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// Arguments go on the stack like the left side of an operator does. The call then swaps each one with the variable that
 	// is the parameter, and returning puts the old values back, which is what lets a function call itself.
-	const eof = token('eof');
 	const skipFunction = seek('skip function', [], ['endfunction']);
 	const decided = saved.flatMap(cell => machine.valueGlyphs(cell, DECIDED));
 	/** Calls on the side of an `and` or `or` that does not matter are evaluated without running the function. */
@@ -1303,20 +1625,35 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// What to do with the value moves out of the way by turning into glyphs that nothing else sees.
 	const keptCells = ['THEN', targets[0]!];
-	const keptGlyphs = levels.map(level => keptCells.map(name => machine.cell(name).values.map(value => machine.mark(`kept ${level} ${name}=${value}`))));
-	const keepContinuation = keptGlyphs.map((kept, level) => machine.proc(`keep continuation ${level}`, [{
-		at: Object.fromEntries(keptCells.map((name, index) => {
-			const { glyphs } = machine.cell(name);
-			return [name, replace(`keep ${name} ${level}`, glyphs.map((glyph, value) => [glyph, [glyphs[0]!, kept[index]![value]!]]))];
-		})),
-	}]));
-	const restoreContinuation = keptGlyphs.map((kept, level) => {
-		const back = kept.map((glyphs, index) => replace(`restore ${keptCells[index]} ${level}`, glyphs.map((glyph, value) => [glyph, [machine.cell(keptCells[index]!).glyphs[value]!]])));
-		const input = keptCells.flatMap((name, index) => [machine.cell(name).glyphs, kept[index]!]);
-		return raw(`restore continuation ${level}`, [machine.head, ...input.flat()], [
-			{ input: [head, ...input], actions: [[4, back[1]!], [3, remove], [2, back[0]!], [1, remove]] },
-		]);
-	});
+	const extraTargets = targets.slice(1);
+	const makeKeeper = (name: string): { keep: Lookup; restore: Lookup; } => {
+		const { glyphs, values } = machine.cell(name);
+		const kept = values.map(value => machine.mark(`kept ${name}=${value}`));
+		return {
+			// the newest one is right after the cell, so that is the one that gets restored
+			keep: machine.proc(`keep ${name}`, [{ when: isPresent(name), at: { [name]: replace(`keep ${name}`, glyphs.map((glyph, value) => [glyph, [glyphs[0]!, kept[value]!]])) } }]),
+			restore: raw(`restore ${name}`, [machine.head, ...glyphs, ...kept], [{
+				input: [head, glyphs, kept],
+				actions: [[2, replace(`restore ${name}`, kept.map((glyph, value) => [glyph, [glyphs[value]!]]))], [1, remove]],
+			}]),
+		};
+	};
+	const keepers = keptCells.map(name => makeKeeper(name));
+	const targetKeepers = extraTargets.map(name => makeKeeper(name));
+	const assigning = numbered('assign', TARGETS);
+	const keepContinuation = [
+		machine.proc('keep targets', [{ when: { THEN: assigning }, call: targetKeepers.map(({ keep }) => keep) }]),
+		...keepers.map(({ keep }) => keep),
+	];
+	/** While these are evaluated, the values before them are in cells that a function could overwrite. */
+	const keepingValues = ['assign1', 'assign2', 'items kept'];
+	// the stack must not be used before those values are taken back from it
+	const startTakingBack = machine.proc('start taking back', [{ when: { THEN: keepingValues }, set: { MODE: 'take back' } }]);
+	const restoreContinuation = [
+		...keepers.map(({ restore }) => restore),
+		machine.proc('restore targets', [{ when: { THEN: assigning }, call: targetKeepers.map(({ restore }) => restore) }]),
+		startTakingBack,
+	];
 
 	const jumpTo = slots.map(slot => raw(`jump to function ${slot}`, [machine.head, token(defines[slot]!), eof], [
 		{
@@ -1386,7 +1723,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			call: [allocate(restores[first]!), assign(`${restores[first]!}:${LAST}`)],
 		};
 	})));
-	const canCall = continuations.filter(name => !/^(?:assign|items)/.test(name) && !functionDepths.some(depth => ['start', 'limit', 'step', 'each'].some(part => name === `${part}${depth}`)));
+	const canCall = continuations.filter(name => !functionDepths.some(depth => ['start', 'limit', 'step', 'each'].some(part => name === `${part}${depth}`)));
 	const enterFunction = machine.proc('enter function', [
 		{
 			when: { THEN: canCall },
@@ -1397,7 +1734,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 						when: { LEVEL: String(level) },
 						set: { LEVEL: String(level + 1) },
 						call: [
-							keepContinuation[level]!,
+							...keepContinuation,
 							...(level === 0 ? [] : [holdLoops[level]!]),
 							machine.proc(`leave PC ${level}`, [{ at: { PC: replace(`return point ${level}`, pc.map(glyph => [glyph, [returnPoints[level]!]])) } }]),
 							jump,
@@ -1420,6 +1757,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const callFunction = ifMatters('call function', [keepArgument, enterFunction], [
 		dropArguments,
 		machine.proc('nothing returned', [{ set: setType('nil') }]),
+		startTakingBack,
 		next,
 		next,
 	]);
@@ -1452,7 +1790,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				call: [
 					releaseLoops[level]!,
 					restoreVariables,
-					restoreContinuation[level]!,
+					...restoreContinuation,
 					raw(`PC to return point ${level}`, [machine.head, ...point, ...pc], [
 						{ input: [head, point, pc], actions: [[2, remove], [1, placeReturned], [1, advance]] },
 						{ input: [head, pc, point], actions: [[2, placeReturned], [2, advance], [1, remove]] },
@@ -1465,6 +1803,242 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ set: { MODE: 'halt' } },
 	]);
 
+	// ---- several values ---------------------------------------------------------------------------------------------
+
+	// The second and third value that a function returns go in registers, and the step after the call spreads them over
+	// whatever the call is the last part of. Anywhere else only the first one counts.
+	const popInto = (register: string): Lookup[] => [loadLeft, popFrame, copy(`A>${register}`)];
+	const returnSeveral = (count: number): Lookup[] => [
+		returnValue,
+		// returning from the program itself has ended it
+		machine.proc(`returned ${count}`, [{ when: { MODE: ['operator', 'take back'] }, set: { MODE: `spread ${count}` } }]),
+	];
+	const nextValue = [pushBinary, next];
+	const tooManyValues: ProcRule = { call: [raise('values')] };
+	const finishReturn = machine.proc('finish return', [
+		{ when: { THEN: 'return', TOKEN: ',' }, set: { ...operand, THEN: 'return 2' }, call: nextValue },
+		{ when: { THEN: 'return 2', TOKEN: ',' }, set: { ...operand, THEN: 'return 3' }, call: nextValue },
+		{ when: { TOKEN: ',' }, ...tooManyValues },
+		{ when: { THEN: 'return 2' }, call: [allocate('LAST'), copy('A>LAST'), loadLeft, popFrame, ...returnSeveral(2)] },
+		{ when: { THEN: 'return 3' }, call: [allocate('LAST'), allocate('MIDDLE'), copy('A>LAST'), ...popInto('MIDDLE'), loadLeft, popFrame, ...returnSeveral(3)] },
+	]);
+	/** Puts the values of an assignment that come before a call on the stack, and takes them back after it. */
+	const keepValues = KEPT.map((op, index) => sequence(`keep value ${index}`, [copy(`TEMP${index}>A`), pushBinary, assign(`TOP:${op}`)]));
+	const takeBack = KEPT.map((op, index): ProcRule => {
+		return { when: { TOP: op }, call: [copy('A>B'), loadLeft, copy(`A>TEMP${index}`), copy('B>A'), popFrame] };
+	});
+	const nextArgument = (name: string, from: string): Lookup[] => [keepArgument, ...push(name), copy(`${from}>A`)];
+	/** Turns a value into one that has another after it, which is then in A. */
+	const keepAsTemp = (index: number, from: string): Lookup[] => [allocate(`TEMP${index}`), copy(`A>TEMP${index}`), copy(`${from}>A`)];
+	const [secondArgument, thirdArgument] = LATER_ARGUMENTS as [string, string];
+
+	// ---- joined strings ---------------------------------------------------------------------------------------------
+
+	const nilA = machine.proc('A := nil', [{ set: setType('nil') }]);
+	const writer = machine.mark('writer');
+	const cutDigits = (count: number, register: string): Record<string, string> => twoDigits(count + (10 * JOINED_TENS), register);
+	const hasColumn = (column: number): Lookup => machine.proc(`room for column ${column}`, [{ when: isPresent(`A.${column}`) }, { call: [assign(`${RESULT}:1`), widenEmpty] }]);
+	const [hasThird, hasFourth] = [hasColumn(2), hasColumn(3)];
+	const declareTexts = machine.proc('declare texts', [{ when: isPresent('TEXTS') }, {
+		call: [
+			allocate('TEXTS'),
+			raw('add buffers', [machine.head, eof], [{ input: [head, [eof]], actions: [[1, replace('buffers', [[eof, [eof, buffersEnd]]])]] }]),
+		],
+	}]);
+
+	/** Goes on once every piece has been read. */
+	const whenRead = (name: string, calls: Lookup[]): Lookup => raw(`when read for ${name}`, [machine.head, ...reader.all, reader.stop], [
+		{ input: [head, [reader.end], [reader.stop]], actions: [[2, remove], [1, remove], ...inOrder(calls)] },
+		{ input: [head, reader.all], actions: [] },
+	]);
+	/** One step reads a few pieces, so that long strings do not add more glyphs at once than HarfBuzz allows. */
+	const readSome = (name: string, step: Lookup, calls: Lookup[]): Lookup => sequence(name, [step, step, step, step, whenRead(name, calls)]);
+
+	const writePiece = pieces.map((glyph, index) => replace(`add piece ${pieceNames[index]!}`, [[writer, [glyph, writer]]]));
+	const writeAt = [writer];
+	/** Adds single characters. */
+	const addWord = memo((word: string) => {
+		const added = [...word].map(char => pieces[pieceNames.indexOf(char)]!);
+		return raw(`add ${word}`, [machine.head, writer], [{ input: [head, writeAt], actions: [[1, replace(`pieces of ${word}`, [[writer, [...added, writer]]])]] }]);
+	});
+	/** Adds what a register has, unless that is a joined string. */
+	const addPieces = memo((register: string) => {
+		const digitAdders = DIGIT_COLUMNS.map((column, index) => raw(
+			`add digit ${column} of ${register}`,
+			[machine.head, ...seeing([STARTED, `${register}.${column}`]), writer],
+			range(10).map((value): Rule => {
+				const isLeadingZero = value === 0 && index > 0;
+				return {
+					input: [head, isLeadingZero ? machine.valueGlyphs(STARTED, YES) : seeing([STARTED]), digit[value]!, writeAt],
+					actions: [[3, writePiece[STRINGS + value]!], [1, machine.setter(1)]],
+				};
+			}),
+		));
+		const addDigitsOf = sequence(`add digits of ${register}`, [byWidth(`add ${register} by width`, width => digitAdders.slice(0, width).toReversed())], { [STARTED]: NO });
+		return machine.proc(`add pieces of ${register}`, [
+			{ when: { [type(register)]: INT }, call: [addDigitsOf] },
+			{ when: { [type(register)]: NEG }, call: [addWord('-'), addDigitsOf] },
+			...['nil', 'true', 'false'].map((word): ProcRule => {
+				return { when: { [type(register)]: typed(word) }, call: [addWord(word)] };
+			}),
+			...strings.map((_, index): ProcRule => {
+				return { when: { [type(register)]: typed('str'), ...twoDigits(index, register) }, find: writeAt, at: { [FOUND]: writePiece[index]! } };
+			}),
+		]);
+	});
+	const finishJoin = sequence('finish join', [
+		raw('cut here', [machine.head, writer], [{ input: [head, writeAt], actions: [[1, replace('cut', [[writer, [cut]]])]] }]),
+		popFrame,
+	], { MODE: 'operator' });
+	const joinRight = machine.proc('join right side', [
+		{ when: isJoined('B'), set: { MODE: 'copy right' }, call: [reader.read('B')] },
+		{ call: [addPieces('B'), finishJoin] },
+	]);
+	/** Starts a buffer, and makes A the first string in it once `before` has used what A was. `after` only runs if there was room. */
+	const startBuffer = (name: string, before: Lookup[], after: Lookup[]): Lookup => machine.proc(`start buffer for ${name}`, [
+		{ when: { TEXTS: String(TEXTS) }, call: [raise('texts')] },
+		{
+			call: [
+				raw('new buffer', [machine.head, buffersEnd], [{ input: [head, [buffersEnd]], actions: [[1, replace('buffer', [[buffersEnd, [bufferStart, writer, buffersEnd]]])]] }]),
+				...before,
+				clearRest('A'),
+				machine.proc('A := new buffer', range(TEXTS).map((index): ProcRule => {
+					const tens = Math.floor(index / 10);
+					return {
+						when: { TEXTS: String(index) },
+						set: { ...setType('str'), ...cutDigits(1, 'A'), 'A.2': String(index % 10), 'TEXTS': String(index + 1) },
+						call: tens === 0 ? [] : [hasFourth, assign(`A.3:${tens}`)],
+					};
+				})),
+				...after,
+			],
+		},
+	]);
+	const copyLeft = startBuffer('copy', [], [assign('MODE:copy left')]);
+	const nextCut = machine.proc('next cut', range(CUTS).slice(1).map((count): ProcRule => {
+		return { when: cutDigits(count, 'A'), set: cutDigits(count + 1, 'A') };
+	}));
+	// if nothing comes after the stop in this buffer, that is where to write
+	const stopToWriter = raw('stop to writer', [reader.stop, cut, bufferStart, buffersEnd], [
+		{ input: [[reader.stop], [bufferStart, buffersEnd]], actions: [[0, replace('writer', [[reader.stop, [writer]]])]] },
+	]);
+	const joinLeft = machine.proc('join left side', [
+		{
+			when: isJoined('A'),
+			call: [
+				reader.read('A'),
+				machine.proc('add in place', [
+					{ when: cutDigits(CUTS, 'A') },
+					{ call: [raw('try to write at stop', [machine.head, reader.stop], [{ input: [head, [reader.stop]], actions: [[1, stopToWriter]] }])] },
+				]),
+				raw('join to buffer', [machine.head, ...reader.all, reader.stop, writer], [
+					{ input: [head, reader.all, writeAt], actions: [[1, remove], [0, nextCut], [0, joinRight]] },
+					{ input: [head, reader.all, [reader.stop]], actions: [[0, copyLeft]] },
+				]),
+			],
+		},
+		{ call: [startBuffer('value', [addPieces('A')], [joinRight])] },
+	]);
+	const cannotJoin = [ifMatters('join', [raise('concat')], [nilA, popFrame])];
+	/** Joins what is on the stack with A. Copying pieces takes steps of its own, and the last one goes back to the expression. */
+	const join = sequence('join', [allocate('B'), copy('A>B'), loadLeft, machine.proc('..', [
+		{ when: { [typeOfA]: errorTypes }, call: [popFrame] },
+		...errorTypes.map((error): ProcRule => {
+			return { when: { [typeOfB]: error }, set: { [typeOfA]: error }, call: [popFrame] };
+		}),
+		...['A', 'B'].flatMap((register): ProcRule[] => [
+			{ when: { [type(register)]: typed(...FALSY, 'true') }, call: cannotJoin },
+			{ when: { [type(register)]: typed('str'), [`${register}.1`]: ARRAY_TENS }, call: cannotJoin },
+		]),
+		{ call: [hasThird, declareTexts, joinLeft] },
+	])]);
+	const copyPiece = raw('copy piece', [machine.head, ...reader.all, writer], [
+		...reader.at.flatMap((glyph, index): Rule[] => [
+			{ input: [head, [glyph], writeAt], actions: [[2, writePiece[index]!], [1, reader.advance]] },
+			{ input: [head, writeAt, [glyph]], actions: [[2, reader.advance], [1, writePiece[index]!]] },
+		]),
+		{ input: [head, [reader.end]], actions: [] },
+	]);
+	const runCopyLeft = readSome('copy left', copyPiece, [joinRight]);
+	const runCopyRight = readSome('copy right', copyPiece, [finishJoin]);
+
+	/** Printing a joined string takes steps of its own too. After them, printing A does nothing. */
+	const writeJoined = sequence('write joined string', [reader.read('A'), assign(`A.1:${PRINTED_TENS}`)], { MODE: 'write' });
+	const toLine = [...writeString, ...PIECE_CHARACTERS.map(char => writeText(char))];
+	const writePieces = raw('write piece', [machine.head, line, ...reader.all], [
+		...reader.at.map((glyph, index): Rule => {
+			return { input: [head, [line], [glyph]], actions: [[2, reader.advance], [1, toLine[index]!]] };
+		}),
+		{ input: [head, [line], [reader.end]], actions: [] },
+	]);
+	const runWrite = readSome('write', writePieces, [assign('MODE:operator')]);
+
+	/** The length of a joined string is the sum of those of its pieces. */
+	const measureJoined = sequence('measure joined string', [reader.read('A'), clear('A')], { ...setType('int'), MODE: 'measure' });
+	const measurePiece = raw('measure piece', [machine.head, ...reader.all, ...textStarts], [
+		...reader.at.map((glyph, index): Rule => {
+			if (index >= STRINGS) {
+				return { input: [head, [glyph]], actions: [[1, reader.advance], [0, increment('A')]] };
+			}
+			return {
+				input: [head, [glyph], ...range(index).map(() => textStarts), [textStarts[index]!]],
+				actions: [[2 + index, startFirstCursor], [1, reader.advance], [0, countText]],
+			};
+		}),
+		{ input: [head, [reader.end]], actions: [] },
+	]);
+	const runMeasure = sequence('measure', [measurePiece, whenRead('measure', [assign('MODE:operator')])]);
+
+	// ---- functions of Lua -------------------------------------------------------------------------------------------
+
+	const makeText = [hasThird, declareTexts];
+	const finishFunction = [popFrame, next];
+	const typeNames: [name: string, when: ProcRule['when']][] = [
+		['number', { [typeOfA]: NUMBER }],
+		['nil', { [typeOfA]: typed('nil') }],
+		['boolean', { [typeOfA]: typed('true', 'false') }],
+		['table', { [typeOfA]: typed('str'), 'A.1': ARRAY_TENS }],
+		['string', { [typeOfA]: typed('str') }],
+	];
+	const findType = machine.proc('type', [
+		{ when: { [typeOfA]: errorTypes }, call: finishFunction },
+		{
+			call: [
+				...makeText,
+				startBuffer('type', [machine.proc('add type', typeNames.map(([name, when]): ProcRule => {
+					return { when, call: [addWord(name)] };
+				}))], [finishJoin, next]),
+			],
+		},
+	]);
+	const toString = machine.proc('tostring', [
+		{ when: isArray, call: [ifMatters('tostring', [raise('array')], finishFunction)] },
+		{ when: { [typeOfA]: [...typed('str'), ...errorTypes] }, call: finishFunction },
+		{ call: [...makeText, startBuffer('tostring', [addPieces('A')], [finishJoin, next])] },
+	]);
+	const absolute = machine.proc('abs', [
+		{ when: { [typeOfA]: NUMBER }, set: setType('int') },
+		{ when: { [typeOfA]: errorTypes } },
+		{ set: setType('arithmetic') },
+	]);
+	const pickExtreme = machine.proc('pick', EXTREMES.map((name): ProcRule => {
+		return {
+			when: { TOP: name },
+			call: [copy('A>B'), loadLeft, arithmetic(name, sequence(`compare for ${name}`, [compareAB, machine.proc(`pick ${name}`, [
+				{ when: { [RESULT]: name === 'max' ? LESS : GREATER }, set: { [RESULT]: EQUAL }, call: [copy('B>A')] },
+				{ set: { [RESULT]: EQUAL } },
+			])]))],
+		};
+	}));
+	/** Works the value in A into the largest or smallest one so far. */
+	const foldArgument = machine.proc('fold argument', [
+		...FIRST_OF.map((name, index): ProcRule => {
+			return { when: { TOP: name }, set: { TOP: EXTREMES[index]! }, call: [keepArgument] };
+		}),
+		{ call: [pickExtreme, keepArgument] },
+	]);
+	const checkNumber = machine.proc('check number', [{ when: { [typeOfA]: [...NUMBER, ...errorTypes] } }, { set: setType('arithmetic') }]);
+
 	// ---- arrays -----------------------------------------------------------------------------------------------------
 
 	// Each item is a register, which is added the first time it is written. Memory is given out a block at a time and never
@@ -1473,7 +2047,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const lengthTokens = identifiers.map(name => `# ${name}`);
 	const insertTokens = identifiers.map(name => `insert ${name}`);
 	const [directTokens, sumTokens, setTokens, setSumTokens] = ['item', 'item sum', 'set item', 'set item sum'].map(word => identifiers.map(name => `${word} ${name}`)) as [string[], string[], string[], string[]];
-	const nilA = machine.proc('A := nil', [{ set: setType('nil') }]);
 	const sizeOf = (array: number): number => ITEMS - (array * BLOCK_ITEMS);
 	const itemOf = (array: number, index: number): string => items[(array * BLOCK_ITEMS) + index]!;
 	const indexIs = (index: number): Record<string, string> => twoDigits(index + 1);
@@ -1578,6 +2151,27 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ call: [raise('gap')] },
 		])] },
 	]);
+	/** Takes the last item out of the array in A. */
+	const removeLast = machine.proc('table.remove', [
+		...lengths.map((cell, array): ProcRule => {
+			return {
+				when: arrayIs(array),
+				call: [machine.proc(`remove last of ${array}`, [
+					{ when: { [cell]: '0' }, call: [nilA] },
+					...range(sizeOf(array)).flatMap((index): ProcRule[] => {
+						const item = itemOf(array, index);
+						const shorter: ProcRule = { when: { [cell]: String(index + 1) }, set: { [cell]: String(index) }, call: [copy(`${item}>A`), assign(`${type(item)}:${typed('nil')[0]!}`)] };
+						if (index === 0 || index % BLOCK_ITEMS > 0) {
+							return [shorter];
+						}
+						const block = array + (index / BLOCK_ITEMS);
+						return [{ ...shorter, when: { ...shorter.when, BLOCKS: String(block + 1) }, set: { ...shorter.set, BLOCKS: String(block) } }, shorter];
+					}),
+				])],
+			};
+		}),
+		{ call: [raise('index')] },
+	]);
 	/** Moves on to evaluating an index, once the array is in A. */
 	const openIndex = (tops: string[]): Lookup => machine.proc(`open ${tops[0]}`, [
 		...tops.map((top, array): ProcRule => {
@@ -1604,8 +2198,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				}))), clearRest('A')],
 			};
 		}),
+		{ when: { [typeOfA]: typed('str'), 'A.1': LITERAL_TENS }, call: [measureText] },
+		{ when: isJoined('A'), call: [measureJoined] },
 		{ when: { TOP: DECIDED }, call: [nilA] },
-		{ call: [ifMatters('length', [raise('index')], [nilA])] },
+		{ call: [ifMatters('length', [raise('length')], [nilA])] },
 	]);
 	const reduce = machine.proc('reduce', [
 		...Object.entries(operations).map(([op, operation]): ProcRule => {
@@ -1615,6 +2211,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			};
 		}),
 		{ when: { TOP: '#' }, call: [popFrame, loadLength] },
+		{ when: { TOP: '..' }, call: [join] },
 		{ when: { TOP: DECIDED }, call: [loadLeft, popFrame] },
 		{ call: [raise('syntax')] },
 	]);
@@ -1712,7 +2309,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: 'local' }, set: { MODE: 'local' }, call: [next] },
 		{
 			when: { TOKEN: identifiers.map(name => `print ${name}`) },
-			call: [loadVariable('A'), machine.proc('print variable', [...raiseErrors, { call: [printValue, endLine, next] }])],
+			call: [loadVariable('A'), machine.proc('print variable', [...raiseErrors, { when: isJoined('A'), set: { TOKEN: ')', THEN: 'print()' }, call: [writeJoined] }, { call: [printValue, endLine, next] }])],
 		},
 		...strings.map((name, index): ProcRule => {
 			return { when: { TOKEN: `print ${name}` }, call: [printString[index]!, endLine, next] };
@@ -1722,7 +2319,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: ';' }, call: [next] },
 		{ when: { TOKEN: 'eof' }, set: { MODE: 'halt' } },
 		{ when: { TOKEN: 'break' }, call: [breakLoop] },
-		{ when: { TOKEN: CALLS }, set: { ...operand, THEN: 'discard' } },
+		{ when: { TOKEN: [...CALLS, 'table.remove('] }, set: { ...operand, THEN: 'discard' } },
 		{ when: { TOKEN: defines }, call: [skipFunction] },
 		{ when: { TOKEN: indexTokens }, set: { ...operand, THEN: 'discard' }, call: [loadVariable('A'), openFind, next] },
 		{ when: { TOKEN: setTokens }, set: { ...operand, THEN: 'discard' }, call: findDirectly(loadIndex) },
@@ -1807,8 +2404,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// ---- expressions ------------------------------------------------------------------------------------------------
 
+	const startCall = machine.proc('start call', CALLS.map((name): ProcRule => {
+		return { when: { TOKEN: name }, call: [next, ...push(name)] };
+	}));
 	const runOperand = machine.proc('operand', [
 		{ when: { TOKEN: atoms }, set: operator, call: [loadValue('A')] },
+		{ when: { THEN: ['assign1', 'items kept'], TOKEN: CALLS }, call: [keepValues[0]!, startCall] },
+		{ when: { THEN: 'assign2', TOKEN: CALLS }, call: [...keepValues, startCall] },
+		...Object.entries({ ...FUNCTIONS, ...EXTREME_FUNCTIONS }).map(([word, op]): ProcRule => {
+			return { when: { TOKEN: word }, call: [next, ...push(op)] };
+		}),
 		{ when: { TOKEN: '(' }, call: [next, ...push('(')] },
 		{ when: { TOKEN: '-' }, call: [next, ...push('neg')] },
 		{ when: { TOKEN: 'not' }, call: [next, ...push('not')] },
@@ -1830,6 +2435,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	const notText = typed(...FALSY, 'true');
 	const finishPrint = machine.proc('finish print', [
+		{ when: isJoined('A'), call: [writeJoined] },
 		{ when: { [typeOfA]: notText, TOKEN: '..' }, call: [raise('concat')] },
 		{ when: { THEN: 'print..', [typeOfA]: notText }, call: [raise('concat')] },
 		{ when: { TOKEN: ',' }, set: { ...operand, THEN: 'print' }, call: [printValue, print(' '), next] },
@@ -1843,7 +2449,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return { when: { [cell]: String(slot) }, set: freed(index), call: [copy(`TEMP${index}>VAR${slot}`)] };
 	})));
 	const storeNil = targets.map((cell, index) => machine.proc(`${cell} = nil`, slots.map((slot) => {
-		return { when: { [cell]: String(slot) }, set: { ...freed(index), ...setType('nil', `VAR${slot}`) } };
+		return { when: { [cell]: String(slot) }, set: freed(index), call: [assign(`${type(`VAR${slot}`)}:${typed('nil')[0]!}`)] };
 	})));
 	const finishTarget = targets.map((_, index) => {
 		// the last value goes straight to its variable, but the ones before it had to wait until every value was known
@@ -1912,23 +2518,32 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: `fordo${depth}` }, call: [raise('index')] },
 		syntaxError,
 	]));
+	/** Prints the values that a function returned, except for the last one, which is printed like any other. */
+	const finishValues = machine.proc('finish values', [
+		{ when: isJoined('A'), call: [writeJoined] },
+		{ when: { THEN: 'print 3' }, set: { THEN: 'print 2' }, call: [printValue, print(' '), copy('MIDDLE>A')] },
+		{ when: { THEN: 'print 2' }, set: { THEN: 'print' }, call: [printValue, print(' '), copy('LAST>A')] },
+	]);
 	const finish = machine.proc('finish', [
 		...raiseErrors,
 		{ when: { THEN: ['print()', 'print', 'print..'] }, call: [finishPrint] },
 		{ when: { THEN: 'single' }, call: [storeTarget[0]!, machine.proc('finish single', [{ ...discardNext, call: [next] }, { set: statement }])] },
-		{ when: { THEN: 'return' }, call: [returnValue] },
+		{ when: { THEN: 'return' }, call: [machine.proc('finish first value', [{ when: { TOKEN: ',' }, call: [finishReturn] }, { call: [returnValue] }])] },
 		{ when: { THEN: 'discard' }, call: [machine.proc('finish discard', [{ ...discardNext, call: [next] }, { set: statement }])] },
 		{ when: { THEN: 'insert' }, call: [machine.proc('finish insert', [{ when: { TOKEN: ',' }, set: operand, call: [openWrite, next] }, syntaxError])] },
 		...Object.entries({ 'assign': finishTarget, 'if': finishIf, 'while': finishWhile, 'until': finishUntil, 'start': finishStart, 'limit': finishLimit, 'step': finishStep, 'each': finishEach, 'each do': finishEachDo })
 			.flatMap(([name, lookups]) => lookups.map((lookup, index): ProcRule => {
 				return { when: { THEN: `${name}${index}` }, call: [lookup] };
 			})),
+		{ when: { THEN: ['return 2', 'return 3'] }, call: [finishReturn] },
+		{ when: { THEN: ['print 2', 'print 3'] }, call: [finishValues] },
 	]);
 
 	const atLeast = (precedence: number): string[] => [...Object.keys(PRECEDENCE), ...DECIDED].filter(op => PRECEDENCE[op.replace(' decided', '')]! >= precedence);
 	/** Every token that starts with one of these operators. */
 	const operatorTokens = (ops: string[]): string[] => ops.flatMap(op => [op, ...startingWith(direct(op))]);
 	const printing = ['print()', 'print', 'print..'];
+	const printingList = ['print()', 'print'];
 	// Most operands in real programs are small literals, and those can be worked into A without loading B, which would mean
 	// clearing the rest of it and then looking through it for the digits that are not there.
 	const higherDigits = DIGIT_COLUMNS.slice(1).flatMap(column => machine.valueGlyphs(`A.${column}`, NON_ZERO));
@@ -2072,16 +2687,64 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { ...top, TOKEN: ints.slice(0, 10).map(name => `${direct(op)} ${name}`) }, call: [withLiteral(op)] },
 		{ when: { ...top, TOKEN: identifiers.map(name => `${direct(op)} ${name}`) }, call: [withVariable(op)] },
 	]);
+	const spread = (count: number): Lookup => {
+		const isThree = count === 3;
+		// a value after the first one is in one of these
+		const [second, third] = [isThree ? 'MIDDLE' : 'LAST', 'LAST'];
+		const ends = (when: ProcRule['when'], call: Lookup[], set: Record<string, string> = {}): ProcRule => {
+			return { when, set: { ...operator, ...set }, call };
+		};
+		const inArray = isThree ? [append, copy('MIDDLE>A'), append, copy('LAST>A')] : [append, copy('LAST>A')];
+		return machine.proc(`spread ${count}`, [
+			...takeBack,
+			{ when: { TOKEN: 'resume' }, call: [next] },
+			ends({ TOP: CALLS, TOKEN: ')' }, [...nextArgument(secondArgument, second), ...(isThree ? nextArgument(thirdArgument, third) : [])]),
+			isThree
+				? { when: { TOP: secondArgument, TOKEN: ')' }, call: [raise('arguments')] }
+				: ends({ TOP: secondArgument, TOKEN: ')' }, nextArgument(thirdArgument, second)),
+			{ when: { TOP: thirdArgument, TOKEN: ')' }, call: [raise('arguments')] },
+			ends({ TOP: BUILDING, TOKEN: '}' }, inArray),
+			ends({ TOP: [...FIRST_OF, ...EXTREMES], TOKEN: ')' }, [foldArgument, copy(`${second}>A`), ...(isThree ? [foldArgument, copy(`${third}>A`)] : [])]),
+			// the first of two values would be where to insert the second
+			{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ')' }, call: [raise('unsupported')] },
+			ends({ THEN: printingList, TOP: 'none', TOKEN: ')' }, [], { THEN: `print ${count}` }),
+			// in the middle of an expression, or of a list
+			ends({ TOKEN: [',', '][', ...operatorTokens(BINARY)] }, []),
+			ends({ THEN: 'assign0', TOP: 'none' }, [
+				...keepAsTemp(0, second),
+				...(isThree ? keepAsTemp(1, third) : []),
+			], { THEN: isThree ? 'assign2' : 'assign1' }),
+			ends({ THEN: 'assign1', TOP: 'none' }, keepAsTemp(1, second), { THEN: 'assign2' }),
+			{ when: { THEN: 'return', TOP: 'none' }, set: operator, call: returnSeveral(count) },
+			isThree
+				? { when: { THEN: ['return 2', 'return 3'], TOP: 'none' }, ...tooManyValues }
+				: { when: { THEN: 'return 2', TOP: 'none' }, set: operator, call: [allocate('MIDDLE'), copy('A>MIDDLE'), loadLeft, popFrame, ...returnSeveral(3)] },
+			{ when: { THEN: 'return 3', TOP: 'none' }, ...tooManyValues },
+			ends({}, []),
+		]);
+	};
+	const finishLibrary = machine.proc('finish function of Lua', [
+		{ when: { TOP: [...FIRST_OF, ...EXTREMES], TOKEN: ',' }, set: operand, call: [foldArgument, next] },
+		{ when: { TOP: FIRST_OF, TOKEN: ')' }, call: [checkNumber, ...finishFunction] },
+		{ when: { TOP: EXTREMES, TOKEN: ')' }, call: [pickExtreme, ...finishFunction] },
+		{ when: { TOP: 'abs', TOKEN: ')' }, call: [absolute, ...finishFunction] },
+		{ when: { TOP: 'type', TOKEN: ')' }, call: [findType] },
+		{ when: { TOP: 'tostring', TOKEN: ')' }, call: [toString] },
+		{ when: { TOP: 'remove', TOKEN: ')' }, call: [ifMatters('remove', [removeLast], [nilA]), ...finishFunction] },
+		// removing an item before the end
+		{ when: { TOP: 'remove', TOKEN: ',' }, call: [raise('unsupported')] },
+		syntaxError,
+	]);
 	const runOperator = machine.proc('operator', [
-		{ when: { THEN: 'print..', TOP: 'none', TOKEN: operatorTokens([...COMPARISONS, 'and', 'or']) }, call: [raise('concat')] },
+		{ when: { THEN: 'print..', TOP: 'none', TOKEN: operatorTokens([...COMPARISONS, 'and', 'or']) }, call: [raise('compared')] },
 		// most operators have nothing on the stack before them, and this is a long list to try one by one
 		...joinedRules({ TOP: 'none' }),
 		...[1, 2, 3, 5, 6].map((precedence): ProcRule => {
 			return { when: { TOP: atLeast(precedence), TOKEN: operatorTokens(BINARY.filter(op => PRECEDENCE[op] === precedence)) }, call: [reduce] };
 		}),
-		{ when: { TOP: atLeast(5), TOKEN: '..' }, call: [reduce] },
+		{ when: { TOP: atLeast(4), TOKEN: '..' }, call: [reduce] },
 		{ when: { THEN: printing, TOP: 'none', TOKEN: '..' }, call: [finish] },
-		{ when: { TOKEN: '..' }, call: [raise('concat')] },
+		{ when: { TOKEN: '..' }, set: operand, call: [next, ...push('..')] },
 		...joinedRules({}),
 		...JOINED.flatMap((op): ProcRule[] => [
 			{ when: { TOKEN: ints.slice(10).map(name => `${direct(op)} ${name}`) }, call: [loadInt('B'), next, loadDigits('B'), operations[op]!] },
@@ -2111,6 +2774,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ',' }, call: [raise('unsupported')] },
 		{ when: { TOP: WRITING, THEN: 'items', TOKEN: ',' }, set: { ...operand, THEN: 'items kept' }, call: [allocate('TEMP0'), copy('A>TEMP0'), next] },
 		{ when: { TOP: WRITING, THEN: 'items kept' }, set: statement, call: [writeItem, popFrame, copy('TEMP0>A'), writeItem, popFrame] },
+		{ when: { TOP: [...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS)] }, call: [finishLibrary] },
 		{ call: [reduce] },
 	]);
 
@@ -2127,6 +2791,13 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'operand': runOperand,
 		'operator': runOperator,
 		'print': runPrint,
+		'copy left': runCopyLeft,
+		'copy right': runCopyRight,
+		'write': runWrite,
+		'measure': runMeasure,
+		'take back': machine.proc('take back', [...takeBack, { set: operator }]),
+		'spread 2': spread(2),
+		'spread 3': spread(3),
 	};
 	const tick = machine.proc('tick', Object.entries(handlers).map(([mode, handler]) => {
 		return { when: { MODE: mode }, call: [handler] };
@@ -2140,7 +2811,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const commit = replace('commit output', [
 		[machine.head, []],
 		[line, [machine.head, line]],
-		[usedSpares, range(SPARES_USED).map(() => spare)],
+		...usedSpares.map((glyph, index): [number, number[]] => [glyph, range(SPARES_USED * (index + 1)).map(() => spare)]),
 	]);
 	const checkProblems = machine.proc('check', Object.entries({ unsupported: ['unsupported', 'function', 'in', 'ipairs('], blocks: ['mismatched'], variables: ['unresolved'] })
 		.map(([error, names]) => {
@@ -2160,6 +2831,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...DIRECT.map(op => direct(op)),
 		...JOINED.flatMap(op => ints.slice(10).map(name => `${direct(op)} ${name}`)),
 		...CALLS,
+		...Object.keys(EXTREME_FUNCTIONS),
 		'{',
 	].filter(name => name !== '..');
 	const declareB = machine.proc('declare B', [{ find: tokensOf(needsB), call: [allocate('B')] }], [eof]);
@@ -2172,11 +2844,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// ---- lexer ------------------------------------------------------------------------------------------------------
 
-	const visible = [...characters.values(), ...VARIANTS.flatMap(variant => variants[variant].values().toArray())];
+	const visible = [...characters.values(), ...escapedGlyphs, ...VARIANTS.flatMap(variant => variants[variant].values().toArray())];
 	const context = (name: string, rules: Rule[], filter?: GlyphSet): Lookup => {
 		return { name, rules, filter };
 	};
-	const variantOf = (variant: Variant, char: string): number => variants[variant].get(char)!;
 	const recolor = (variant: Variant): Lookup => replace(`to ${variant}`, CHARACTERS.map(char => [plain(char), [variantOf(variant, char)]]));
 	const toComment = recolor('comment');
 	const gathering = machine.mark('gathering');
@@ -2202,8 +2873,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ back: [notBracket], input: [everyPlain], actions: [[0, toBlock]] },
 		{ back: [[bracket], notBracket], input: [everyPlain], actions: [[0, toBlock]] },
 		{ back: [variants.comment.values().toArray()], input: [everyPlain], actions: [[0, toComment]] },
-		...quotes.map(({ quote, variant }): Rule => {
-			const inside = [openQuote(quote), ...CHARACTERS.filter(char => char !== quote).map(char => variantOf(variant, char))];
+		...escaped.flatMap(({ variant, lead, glyphs }): Rule[] => {
+			const others = CHARACTERS.filter(char => !(char in ESCAPES));
+			const known = glyphs.entries().map(([char, glyph]): [number, number[]] => [plain(char), [glyph]]).toArray();
+			return [
+				{ back: [[lead]], input: [known.map(([glyph]) => glyph)], actions: [[0, replace(`escape in ${variant}`, known)]] },
+				{ back: [[lead]], input: [everyPlain], actions: [[0, replace(`wrong escape in ${variant}`, others.map(char => [plain(char), [unsupported, variantOf(variant, char)]]))]] },
+			];
+		}),
+		...quotes.map(({ quote, variant }, index): Rule => {
+			const inside = [openQuote(quote), ...escaped[index]!.glyphs.values(), ...CHARACTERS.filter(char => char !== quote).map(char => variantOf(variant, char))];
 			return { back: [inside], input: [everyPlain], actions: [[0, recolor(variant)]] };
 		}),
 		...quotes.map(({ quote }): Rule => {
@@ -2223,20 +2902,21 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const undecidedEof = undecidedBlocks.get('eof')!;
 	const endAfter = replace('end after', visible.map(glyph => [glyph, [glyph, undecidedEof]]));
 	const unfinished = replace('unfinished comment', inBlock.map(glyph => [glyph, [glyph, mismatched, undecidedEof]]));
-	const findEnd = [
+	const findEnd: Lookup[] = [
 		context('last space', [
 			{ input: [[space]], ahead: [visible], actions: [] },
 			{ input: [[space]], actions: [[0, toComment]] },
 		]),
 		{ name: 'trailing spaces', backwards: { replace: new Map([[space, variantOf('comment', ' ')]]), ahead: trailing } },
-		context('end', [
+		// an unsupported escape has put a token in the text already, which this must look past
+		{ name: 'end', filter: [undecidedEof], seesText: true, rules: [
 			{ back: [trailing], input: [trailing], actions: [] },
 			{ input: [trailing], actions: [[0, replace('end before', trailing.map(glyph => [glyph, [undecidedEof, glyph]]))]] },
 			{ input: [visible], ahead: [visible], actions: [] },
 			{ back: [[bracket]], input: [[bracket]], actions: [[0, endAfter]] },
 			{ input: [inBlock], actions: [[0, unfinished]] },
 			{ input: [visible], actions: [[0, endAfter]] },
-		]),
+		] },
 	];
 
 	const fold = replace('fold', CHARACTERS.map(char => [plain(char), []]));
@@ -2543,8 +3223,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinNames('define', ['function'], ['('], slot => defines[slot]!),
 		joinNames('call', [], ['('], slot => CALLS[slot]!),
 		joinNames('index', [], ['['], slot => `index id${slot}`),
-		// this is the length of the item
-		{ input: [[token('#')], tokensOf(identifiers), [token('[')]], actions: [] },
+		// this is the length of the item, or of what the function returns
+		{ input: [[token('#')], tokensOf(identifiers), tokensOf(['[', '(', ...strings])], actions: [] },
 		joinNames('length', ['#'], [], slot => `# id${slot}`),
 		joinInto(']=', [[token(']')], [token('=')]], 0, [[']', ']=']]),
 		joinInto('][', [[token(']')], [token('[')]], 0, [[']', '][']]),
@@ -2649,18 +3329,27 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		const name = tokenNames[(row * rowSize) + column];
 		return name === undefined ? [] : [[glyph, [token(name)]]];
 	})));
-	const gatherOne = raw('gather token', [gathering, ...everyToken, textEnd], commonFirst(tokenNames).map((name): Rule => {
-		const index = tokenNames.indexOf(name);
-		return {
-			input: [[gathering], [token(name)]],
-			actions: [
-				[1, remove],
-				[0, placeRow[Math.floor(index / rowSize)]!],
-				[0, placeColumn[index % rowSize]!],
-				...(name === 'eof' ? [[1, remove]] satisfies Rule['actions'] : []),
-			],
-		};
+	const gatheredTokens = splitTokens(tokenNames, rowSize);
+	const gatherInRow = raw('gather token in row', [...tokenRows, gathering, ...everyToken], gatheredTokens.columns.map((names, column): Rule => {
+		return { input: [tokenRows, [gathering], tokensOf(names)], actions: [[2, remove], [0, placeColumn[column]!]] };
 	}));
+	const gatherOne = raw('gather token', [gathering, ...everyToken, textEnd], [
+		...gatheredTokens.common.map((name): Rule => {
+			const index = tokenNames.indexOf(name);
+			return {
+				input: [[gathering], [token(name)]],
+				actions: [
+					[1, remove],
+					[0, placeRow[Math.floor(index / rowSize)]!],
+					[0, placeColumn[index % rowSize]!],
+					...(name === 'eof' ? [[1, remove]] satisfies Rule['actions'] : []),
+				],
+			};
+		}),
+		...gatheredTokens.rows.map((names, row): Rule => {
+			return { input: [[gathering], tokensOf(names)], actions: [[0, placeRow[row]!], [0, gatherInRow]] };
+		}),
+	]);
 	const checkGathered = raw('check gathered', [boot, gathering, beside], [
 		{ input: [[boot], [gathering]], actions: [] },
 		{ input: [[boot]], actions: [[0, finishGathering]] },
@@ -2689,23 +3378,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// Fills in printed strings, one string at a time. A cursor walks along its text in the program, and every place that
 	// printed it gets each character as the cursor passes.
 	const copying = machine.mark('copying');
-	const cursorStart = machine.mark('cursor start');
-	const cursorEnd = machine.mark('cursor end');
-	const cursorAt = new Map(CHARACTERS.map(char => [char, machine.mark(`cursor ${char}`)]));
-	const cursors = [cursorStart, cursorEnd, ...cursorAt.values()];
-	const stringText = (['double', 'single'] as const).flatMap(variant => CHARACTERS
-		.filter(char => char !== QUOTES[variant])
-		.map(char => [char, variantOf(variant, char)] as const));
-	const moveCursor: Lookup = {
-		...raw('move cursor', cursors, [
-			{
-				input: [cursors, stringText.map(([, glyph]) => glyph)],
-				actions: [[1, replace('place cursor', stringText.map(([char, glyph]) => [glyph, [glyph, cursorAt.get(char)!]]))], [0, remove]],
-			},
-			{ input: [cursors], actions: [[0, replace('end cursor', cursors.map(glyph => [glyph, [cursorEnd]]))]] },
-		]),
-		seesText: true,
-	};
 	const starts = [startIdle, startCopying];
 	/** Runs a lookup at every one of these glyphs in the output. */
 	const everywhere = (name: string, glyph: number, lookup: Lookup, isGrowing = false): Lookup => {
@@ -2727,7 +3399,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const startCopyingText = replace('start copying', [[startIdle, [startCopying]]]);
 	const beginString = raw('begin string', [startIdle, ...references, line], [
 		...strings.map((name, index): Rule => {
-			const placeCursor = replace(`cursor at ${name}`, [[textStarts[index]!, [textStarts[index]!, cursorStart]]]);
+			const placeCursor = replace(`cursor at ${name}`, [[textStarts[index]!, [textStarts[index]!, firstCursor.begin]]]);
 			return {
 				input: [[startIdle], [references[index]!]],
 				actions: inOrder([
@@ -2739,15 +3411,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 		{ input: [[startIdle], [line]], actions: [[0, replace('strings done', [[startIdle, [startDone]]])]] },
 	]);
-	const copyText = raw('copy text', [startCopying, ...cursors, textEnd], [
-		{ input: [[startCopying], [cursorStart]], actions: [[1, moveCursor]] },
+	const copyText = raw('copy text', [startCopying, ...firstCursor.all, textEnd], [
+		{ input: [[startCopying], [firstCursor.begin]], actions: [[1, firstCursor.move]] },
 		{
-			input: [[startCopying], [cursorEnd]],
+			input: [[startCopying], [firstCursor.end]],
 			actions: [[1, remove], [0, everywhere('stop copies', copying, remove)], [0, replace('stop copying', [[startCopying, [startIdle]]])]],
 		},
-		...CHARACTERS.map((char): Rule => {
-			const addCopy = replace(`copy ${char}`, [[copying, [pending.get('output')!.get(char)!, copying]]]);
-			return { input: [[startCopying], [cursorAt.get(char)!]], actions: [[1, moveCursor], [0, everywhere(`copy ${char}`, copying, addCopy, true)]] };
+		...TEXT_CHARACTERS.map((char): Rule => {
+			const drawn = new Map([['\n', pendingNewline], ['\t', pendingTab]]).get(char) ?? pending.get('output')!.get(char)!;
+			const addCopy = replace(`copy ${char}`, [[copying, [drawn, copying]]]);
+			return { input: [[startCopying], [firstCursor.at.get(char)!]], actions: [[1, firstCursor.move], [0, everywhere(`copy ${char}`, copying, addCopy, true)]] };
 		}),
 	]);
 	const fillStrings = context('fill in strings', [{ input: [starts], actions: range(16).map((index): [number, Lookup] => [0, index % 8 === 0 ? beginString : copyText]) }]);
@@ -2758,15 +3431,28 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const uncounted = machine.mark('uncounted');
 	const rowEnd = machine.mark('row end');
 	const columnAt = rowWidths.map(width => machine.mark(`column ${width}`));
-	const printed = pending.values().flatMap(glyphs => glyphs.values()).toArray();
+	const uncountedTab = machine.mark('uncounted tab');
+	const tabMarks = tabWidths.map(width => machine.mark(`tab ${width}`));
+	const printedCharacters = pending.values().flatMap(glyphs => glyphs.values()).toArray();
+	const printed = [...printedCharacters, ...pendingTabs];
 	const markRows = replace('mark rows', [
-		...printed.map((glyph): [number, number[]] => [glyph, [uncounted, glyph]]),
+		...printedCharacters.map((glyph): [number, number[]] => [glyph, [uncounted, glyph]]),
+		[pendingTab, [uncountedTab, pendingTab]],
 		[pendingNewline, [rowEnd, pendingNewline]],
 		[line, [rowEnd, pendingReturns[0]!]],
 	]);
 	const widths = rowWidths.slice(1);
+	/** Goes from a column to the next one that tabs stop at. */
+	const tabFrom = (column: number, before: number[] = []): Lookup => {
+		const width = TAB_WIDTH - (column % TAB_WIDTH);
+		return replace(`tab from ${column}`, [[uncountedTab, [...before, tabMarks[width - 1]!, columnAt[column + width]!]]]);
+	};
 	const layOut = [
 		context('count columns', [
+			...widths.map((width): Rule => {
+				return { back: [[columnAt[width]!]], input: [[uncountedTab]], actions: [[0, width < PAGE_WIDTH ? tabFrom(width) : tabFrom(0, [pendingWrap])]] };
+			}),
+			{ input: [[uncountedTab]], actions: [[0, tabFrom(0)]] },
 			...widths.map((width): Rule => {
 				return {
 					back: [[columnAt[width]!]],
@@ -2775,7 +3461,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				};
 			}),
 			{ input: [[uncounted]], actions: [[0, replace('first column', [[uncounted, [columnAt[1]!]]])]] },
-		], [uncounted, rowEnd, ...columnAt]),
+		], [uncounted, uncountedTab, rowEnd, ...columnAt]),
+		context('widths of tabs', tabWidths.map((width, index) => {
+			const settleTab = replace(`tab of ${width}`, [[pendingTab, [pendingTabs[index]!]]]);
+			return { back: [columnAt, [tabMarks[index]!]], input: [[pendingTab]], actions: [[0, settleTab]] };
+		})),
 		context('end rows', widths.map((width) => {
 			return {
 				back: [[rowEnd], printed, [columnAt[width]!]],
@@ -2790,6 +3480,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...[...pending].flatMap(([variant, glyphs]) => [...glyphs].map(([char, glyph]): [number, number[]] => [glyph, [variantOf(variant, char)]])),
 		...rowWidths.flatMap((width): [number, number[]][] => [[pendingNewlines[width]!, [newlines[width]!]], [pendingReturns[width]!, [returns[width]!]]]),
 		[pendingWrap, [wrap]],
+		...pendingTabs.map((glyph, index): [number, number[]] => [glyph, [tabs[index]!]]),
 	]);
 
 	/** What filling in strings still needs once the program has finished. */
@@ -2851,6 +3542,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		drawings,
 		outOfFuel: [boot, gathered, startIdle, startCopying, startDone],
 		returns: widthsOf(returns),
+		tabs: new Map(tabs.map((glyph, index) => [glyph, tabWidths[index]!])),
 		newlines: widthsOf(newlines).set(wrap, PAGE_WIDTH),
 	};
 }

@@ -6,7 +6,7 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (248 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (274 KiB).
 
 ## Using it
 
@@ -31,11 +31,12 @@ A small part of Lua:
 - `+ - * // %`, comparisons, `and`, `or`, `not` and parentheses
 - `local`, and assignment to up to 3 names at once
 - `if`, `while`, `repeat`, `for` with a step, `do` and `break`
-- `print`, and `..` directly inside `print`
+- `..`, `#s`, all six comparisons between strings, and the escapes `\n`, `\t`, `\\`, `\"` and `\'`
+- `print`, `type`, `tostring`, `math.max`, `math.min` and `math.abs`
 - calls with one string and no parentheses, like `print "hi"`
-- functions with up to 3 arguments and one return value, which can call themselves
+- functions with up to 3 arguments and 3 return values, which can call themselves
 - arrays: `{1, 2, 3}`, `t[i]`, `t[i] = v`, `#t`, arrays in arrays, and swaps like `t[i], t[j] = t[j], t[i]`
-- `for i, v in ipairs(t)`, the same with `pairs`, and `table.insert(t, v)`
+- `for i, v in ipairs(t)`, the same with `pairs`, `table.insert(t, v)` and `table.remove(t)`
 - comments, and `--[[ block comments ]]`, which can go in the middle of the line
 
 There are no tables with other keys, floats, closures or `goto`. Using one is an error.
@@ -43,19 +44,21 @@ There are no tables with other keys, floats, closures or `goto`. Using one is an
 Where it differs from real Lua:
 
 - Numbers can have 10 digits. Going past that is a `number too big` error.
-- A program can use 12 names and 20 strings, and nest blocks 5 deep, or 4 deep in a function.
+- A program can use 12 names and 30 strings, and nest blocks 5 deep, or 4 deep in a function.
 - Each name is one variable for the whole program, so an inner `local` with the same name overwrites the outer one, and a loop variable outlives its loop.
 - Functions are defined at the top level with `function f(a, b)` or `local function f(a, b)`, and are not values. Only their parameters are separate for each call.
-- Recursion goes about 10 calls deep before `stack overflow`, and a function cannot call itself from inside its own loop.
-- A function cannot be called in an assignment to several names or items, or in the header of a `for` inside a function.
+- Recursion goes 16 calls deep before `stack overflow`, or less when every call has more to keep, and a function cannot call itself from inside its own loop.
+- A function cannot be called in the header of a `for` inside a function.
 - A call that returns nothing prints `nil`.
 - All arrays share room for 24 items, given out 6 at a time. An array takes the next 6 when it grows, so it can only do that while nothing else has them. An array that is no longer used keeps its room. Running out is a `no room left for arrays` error.
 - Arrays start at 1 and cannot have gaps: only the item after the last can be added, and only the last can be set to `nil`.
-- `#` only works on arrays. Arrays cannot be printed.
-- `ipairs` and `pairs` only work in the header of a `for`, and both go through an array in order. `table.insert` only adds to the end, and is the only function from the `table` library.
+- Arrays cannot be printed.
+- `ipairs` and `pairs` only work in the header of a `for`, and both go through an array in order. `table.insert` only adds to the end, and `table.remove` only removes from there.
+- Functions of Lua are not values either, and the ones listed above are the only ones.
 - `print` puts a space between values, not a tab, and prints each one as it goes. If a later one fails, the earlier ones have already appeared.
 - Syntax errors other than mismatched blocks and unfinished block comments appear when the program reaches them.
-- Strings can be printed, stored and compared for equality when they are the same literal. Comparing two different literals is an error, and so is arithmetic on a string.
+- There is room for 50 joined strings. `..`, `tostring` and `type` each make one, except that adding to the end of the newest string, as in `s = s .. "*"`, only needs another one every 40 times. Running out is a `no room left for strings` error.
+- Comparing right after `..` in `print` needs parentheses, as in `print((a .. b) == c)`. Arithmetic on a string is an error.
 
 ## Fuel
 
@@ -68,11 +71,11 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 | Program | Line length | Needs, HarfBuzz 15.0 | Needs, Chromium main |
 | --- | --- | --- | --- |
 | squares of 1 to 5 | 30 | 30 or less | 8 |
-| FizzBuzz to 15 | 135 | 135 or less | 35 |
-| Fibonacci below 1,000 | 62 | 62 or less | 49 |
-| primes up to 20 | 105 | 105 or less | 119 |
-| factorial of 10, recursive | 81 | 81 or less | 86 |
-| sorting 5 numbers | 147 | 147 or less | 78 |
+| FizzBuzz to 15 | 135 | 135 or less | 36 |
+| Fibonacci below 1,000 | 62 | 62 or less | 50 |
+| primes up to 20 | 105 | 105 or less | 120 |
+| factorial of 10, recursive | 81 | 81 or less | 92 |
+| sorting 5 numbers | 147 | 147 or less | 79 |
 | Collatz steps from 27 (111 of them) | 86 | 124 | 188 |
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
@@ -89,15 +92,16 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 2. The tokens move to the start of the line, away from the text, and common sequences are joined: `print(i)` becomes one token, and so does `+ 1`.
 3. An invisible glyph in front of them expands into memory: one glyph per cell, where the glyph is the value. `A.3=7` is a different glyph from `A.3=8`.
 4. A contextual lookup matches the cells it needs, replaces them, and calls other lookups. Mark filtering lets each one see only its own cells, however far apart they are. That makes it a procedure.
-5. Less common procedures that see the same cells share a lookup, because a font can only have so many. The glyph at the start of memory changes to say which of them to run.
-6. The program counter is an invisible glyph that sits among the tokens and moves along them.
-7. When the program ends, printed strings are filled in from the text, and one last lookup deletes the invisible glyphs and swaps the printed ones for visible ones. Newlines are glyphs with a cursive attachment that hangs the rest of the text one line lower.
+5. Strings made by `..` are kept after the tokens, as a row of pieces: strings from the program, digits and letters. A mark says where each string ends, so a longer one can go on in the same row, and the shorter one is still there.
+6. Less common procedures that see the same cells share a lookup, because a font can only have so many. The glyph at the start of memory changes to say which of them to run.
+7. The program counter is an invisible glyph that sits among the tokens and moves along them.
+8. When the program ends, printed strings are filled in from the text, and one last lookup deletes the invisible glyphs and swaps the printed ones for visible ones. Newlines are glyphs with a cursive attachment that hangs the rest of the text one line lower.
 
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division.
 
 Distance is what costs the most, so most of the design is about keeping memory, tokens and the program counter close together.
 
-HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. The lookup that fetches the next token has about 2,000 rules, so the common tokens come first.
+HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. There are about 2,400 tokens, so the lookup that fetches the next one only has a rule each for the common ones. It finds the others by their row in a grid, and then by their column.
 
 | File | What it does |
 | --- | --- |

@@ -110,6 +110,10 @@ export function buildFont(): MoonotypeFont {
 		advances.set(glyph, -count * width);
 		exits.set(glyph, [-count * width, -lineHeight]);
 	}
+	for (const [glyph, count] of lua.tabs) {
+		outlines[glyph] = { ...outlines[glyph]!, advance: count * width };
+		exits.set(glyph, [count * width, 0]);
+	}
 	for (const [glyph, count] of lua.returns) {
 		advances.set(glyph, -count * width);
 	}

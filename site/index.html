@@ -204,8 +204,12 @@ footer {
 <p>The candidate should mention that this is not how you would do it in production.</p>
 <pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Technical interviews, second round, a program you can edit" style="--rows: 6">local t = {5, 3, 9, 1, 7} for i=1,#t do for j=1,#t-i do if t[j] > t[j+1] then t[j], t[j+1] = t[j+1], t[j] end end end for i=1,#t do print(t[i]) end</pre>
 
+<h3>2.8 &ndash; Progress reports</h3>
+<p>The last 10% takes as long as the rest.</p>
+<pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="Progress reports, a program you can edit" style="--rows: 2">local function bar(n) local s = "" for i=1,10 do if i &lt;= n then s = s .. "#" else s = s .. "-" end end return "[" .. s .. "] " .. n * 10 .. "%" end print(bar(9))</pre>
+
 <h2 id="language">3 &ndash; The Language</h2>
-<p>A small part of Lua: integers, strings, booleans and nil; arithmetic, comparisons and logic; local, if, while, repeat, for, do, break, print and comments; functions with up to three arguments, which can call themselves; and arrays.</p>
+<p>A small part of Lua: integers, strings, booleans and nil; arithmetic, comparisons and logic; local, if, while, repeat, for, do, break, print and comments; functions with up to three arguments and three results, which can call themselves; arrays; joining, comparing and measuring strings; and a few functions from the standard library.</p>
 <p>There are no other tables, floats, closures or modules. Errors are reported in the usual way:</p>
 <pre class="program" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="An error, a program you can edit" style="--rows: 3">print("so far so good") launch()</pre>
 
@@ -213,8 +217,9 @@ footer {
 <ul>
 <li>A program is one line long.</li>
 <li>Numbers stop at 10 digits.</li>
-<li>Recursion stops after about 10 calls.</li>
+<li>Recursion stops after 16 calls.</li>
 <li>Arrays have room for 24 items between them.</li>
+<li>A program can join 50 strings.</li>
 <li>Programs run on fuel, and fuel is spaces. If you see <code>error: out of fuel</code>, add spaces to the end of the line.</li>
 <li>Real Lua is not a font.</li>
 </ul>
@@ -226,7 +231,7 @@ footer {
   letter-spacing: 0;
   white-space: pre;
 }</pre>
-<p><a class="download" href="https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2">Download moonotype.woff2</a> (248 KiB)</p>
+<p><a class="download" href="https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2">Download moonotype.woff2</a> (274 KiB)</p>
 </main>
 <footer>Letters from JetBrains Mono, under the <a href="OFL.txt">SIL Open Font License 1.1</a>. Not affiliated with the authors of Lua.</footer>
 </div>
