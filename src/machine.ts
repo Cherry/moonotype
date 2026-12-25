@@ -36,6 +36,8 @@ export const FOUND = 'found';
 
 /** Cells with more values than this are set in two steps. One step needs a lookup for each value. */
 const MAX_DIRECT_VALUES = 64;
+/** How many procedures can be combined into one lookup. The lookups that set cells also set these, so more would need new ones. */
+const OPCODES = MAX_DIRECT_VALUES;
 /** With more rules than this, HarfBuzz looks for two glyphs before trying any of them, even if every rule needs only one. */
 const MAX_SLOW_RULES = 4;
 
@@ -51,10 +53,16 @@ export class Machine {
 	readonly names: string[] = [];
 	readonly marks = new Set<number>();
 	readonly head: number;
+	/** HEAD, and what it turns into to say which of the procedures in a combined lookup should run. */
+	readonly opcodes: readonly number[];
+	/** The lookups that turn HEAD into each of those, and back. */
+	readonly opcodeSetters: readonly Lookup[];
 
 	constructor(baseGlyphs: number) {
 		this.names.length = baseGlyphs;
-		this.head = this.mark('HEAD');
+		this.opcodes = Array.from({ length: OPCODES }, (_, index) => this.mark(index === 0 ? 'HEAD' : `HEAD for ${index}`));
+		this.head = this.opcodes[0]!;
+		this.opcodeSetters = this.opcodes.map((_, index) => this.setter(index));
 	}
 
 	/** The lookups that set a cell to a value when they run at the cell. */
@@ -210,9 +218,10 @@ export class Machine {
 
 	/** Fills in the setters. Call once every cell exists. */
 	finish(): void {
-		const direct = this.cells.values().filter(({ name, values }) => !this.groups.has(name) && values.length <= MAX_DIRECT_VALUES).toArray();
+		const directCells = this.cells.values().filter(({ name, values }) => !this.groups.has(name) && values.length <= MAX_DIRECT_VALUES);
+		const direct = directCells.map(({ glyphs }) => glyphs).toArray();
 		for (const [index, setter] of this.setters.entries()) {
-			for (const { glyphs } of direct) {
+			for (const glyphs of [this.opcodes, ...direct]) {
 				if (setter && index < glyphs.length) {
 					for (const glyph of glyphs) {
 						setter.replace!.set(glyph, [glyphs[index]!]);

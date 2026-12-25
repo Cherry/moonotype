@@ -16,6 +16,7 @@ import {
 	OUT_OF_FUEL,
 	VARIANTS,
 	buildLua,
+	rarity,
 } from './lua.ts';
 import { buildGdef, buildGpos, buildGsub } from './otl.ts';
 
@@ -29,6 +30,9 @@ const sourceFile = path.join(root, 'node_modules/@fontsource/jetbrains-mono/file
 const COLORS: Partial<Record<Variant, number>> = { double: 0, single: 0, comment: 1, block: 1, output: 2, error: 3, keyword: 4 };
 const LIGHT: Rgb[] = [[0x0A, 0x72, 0x3C], [0x7A, 0x7F, 0x8C], [0x1D, 0x4E, 0xD8], [0xC0, 0x26, 0x26], [0x7A, 0x36, 0xB1]];
 const DARK: Rgb[] = [[0x8F, 0xD6, 0x94], [0x7D, 0x85, 0x99], [0xF2, 0xD4, 0x7C], [0xFF, 0x8A, 0x80], [0xC9, 0xA6, 0xF5]];
+
+/** Keeping lookups up to this rarity separate covers most calls. Raising it makes programs faster, but leaves less room for new lookups. */
+const COMMON_RARITY = 3;
 
 export interface MoonotypeFont {
 	bytes: Uint8Array;
@@ -93,7 +97,11 @@ export function buildFont(): MoonotypeFont {
 		colored.set(glyph, [{ layer: message, color: COLORS.error! }]);
 	}
 
-	const { gsub, markSets, stats, lookupNames } = buildGsub(lua.topLevel, 'calt');
+	const { gsub, markSets, stats, lookupNames } = buildGsub(lua.topLevel, 'calt', {
+		glyphs: lua.machine.opcodes,
+		setters: lua.machine.opcodeSetters,
+		isCommon: ({ name }) => rarity(name) <= COMMON_RARITY,
+	});
 	const width = outlines[1]!.advance;
 	const printed = [...lua.variants.output.values(), ...lua.variants.error.values()];
 	const exits = new Map<number, Exit>(printed.map(glyph => [glyph, [width, 0]]));
