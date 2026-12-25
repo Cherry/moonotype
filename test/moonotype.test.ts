@@ -17,6 +17,12 @@ function run(program: string, length = 1500): ReturnType<Shaper['run']> {
 	return shaper.run(program.padEnd(length));
 }
 
+const websitePrograms = (): string[] => {
+	const page = fs.readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
+	return page.matchAll(/<pre class="program[^>]*>([^<]*)<\/pre>/g).map(([, code]) => code!.replaceAll('&lt;', '<')).toArray();
+};
+const websiteProgram = (start: string): string => websitePrograms().find(program => program.startsWith(start))!;
+
 const UNFINISHED = new Set([OUT_OF_FUEL, ERRORS.steps, ERRORS.deep, ERRORS.full, ERRORS.texts]);
 const FIZZBUZZ = 'for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end';
 
@@ -79,6 +85,14 @@ describe('programs', () => {
 		['type and tostring', 'print(type(1), type("a" .. 1), type(nil), type(1 < 2), type({})) print(tostring(-12) == "-12", tostring(nil) .. tostring(true), type(tostring(1)))', 'number string nil boolean table\ntrue niltrue string\n'],
 		['skipped functions of the library are not errors', 'local x print(x and #x .. "a", x and math.abs(x), x and type(1), x and table.remove(x), x and tostring({}))', 'nil nil nil nil nil\n'],
 		['names without a value become nil', 'local a, b, c = 1, 2, 3 a, b, c = 4, 5 print(a, b, c)', '4 5 nil\n'],
+		['counting up and down across digits', 'local a, b = 98, 2 for i = 1, 4 do a = a + 1 b = b - 1 print(a, b) end a = a + 950 b = b - 1000 print(a, b)', '99 1\n100 0\n101 -1\n102 -2\n1052 -1002\n'],
+		['powers of ten', 'for i = 1, 2 do local x = i * 10000 - 15050 print(x * 100, x // 10, x // 1000, x % 10, x % 1000) end local y = 7 print(y // 100, y * 1000, -y // 10)', '-505000 -505 -6 0 950\n495000 495 4 0 950\n0 7000 -1\n'],
+		['numbers that only start like a power of ten', 'local x = 5250 print(x // 105, x % 1001, x * 101, x // 1050)', '50 245 530250 5\n'],
+		['scaling a variable in place', 'local n = 27 for i = 1, 4 do n = 3 * n + 1 print(n) n = n // 2 print(n) end n = -7 n = n // 2 print(n) n = 3 * n + 1 print(n)', '82\n41\n124\n62\n187\n93\n280\n140\n-4\n-11\n'],
+		['remainders by a variable', 'local a, b = 100, 7 print(a % b, a // b) b = 13 print(a % b, a // b) a = -100 print(a % b, a // b)', '2 14\n9 7\n4 -8\n'],
+		['moving values along variables', 'local a, b, c = 0, 1, 0 while a < 90 do c = a + b a = b b = c end print(a, b, c)', '144 233 233\n'],
+		['changing the limit of a loop on the way', 'local n = 3 for i = 1, n do n = n + 10 print(i, n) end', '1 13\n2 23\n3 33\n'],
+		['a program that ends while its last loop fills an array', 'local t = {} for i = 1, 12 do t[i] = 7 end', ''],
 		['a loop right after another one', 'for i=1,2 do print(i) end while true do print(3) break end', '1\n2\n3\n'],
 	])('%s', (_, program, output) => {
 		expect(run(program)).toEqual({ source: program.padEnd(1500), output });
@@ -115,6 +129,10 @@ describe('programs', () => {
 		['shapes', 'for i = 1, 2 do for j = 1, 2 do if i == j then io.write("■ ") else io.write("· ") end end print() end print("◆" .. "●", #"■", #"·", "■" < "●", "~" < "·")', '■ · \n· ■ \n◆● 3 2 true true\n'],
 		['functions that build strings', 'local function rep(s, n) if n == 0 then return "" end return s .. rep(s, n - 1) end print(rep("ab", 5), #rep("*", 9))', 'ababababab 9\n'],
 		['recursion with several values', 'local function fib(n) if n < 2 then return n, 0 end local a, b = fib(n - 1) return a + b, a end print(fib(12))', '144 89\n'],
+		['adding up deeper than 16 calls', 'local function sum(n) if n == 0 then return 0 end return n + sum(n - 1) end print(sum(100), sum(3))', '5050 6\n'],
+		['calling itself last deeper than 16 calls', 'local function down(n) if n < 3 then return n, "end" end return down(n - 2) end print(down(99))', '1 end\n'],
+		['multiplying what a call to itself returns', 'local function f(n) if n == 0 then return -1 end return f(n - 1) * n end local t = {f(3), f(5)} print(t[1], t[2], f(4) // f(2))', '-6 -120 12\n'],
+		['shades', 'print("█▓▒░", #"█", "█" < "░", "▓" < "■")', '█▓▒░ 3 true true\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
 	])('functions: %s', (_, program, output) => {
 		expect(run(program, 3000)).toEqual({ source: program.padEnd(3000), output });
@@ -188,6 +206,10 @@ describe('errors', () => {
 		['recursion inside a loop over an array', 'local function f(t) for _, v in ipairs(t) do f(t) end end f({1})', ERRORS.reentry],
 		['too many names', `${[...'abcdefghijklm'].join(' = 1 ')} = 1`, ERRORS.variables],
 		['a literal with too many digits', 'print(12345678901)', ERRORS.range],
+		['a result with one zero too many', 'local x = 1234567890 print(x * 10)', ERRORS.range],
+		['scaling a variable past the last digit', 'local n = 9999999999 n = 3 * n + 1', ERRORS.range],
+		['counting up nothing', 'local n n = n + 1', ERRORS.arithmetic],
+		['adding text to what a call to itself returns', 'local function f(n) if n == 0 then return "a" end return n + f(n - 1) end print(f(3))', ERRORS.arithmetic],
 		['a result with too many digits', 'print(9999999999 + 1)', ERRORS.range],
 	])('%s', (_, program, error) => {
 		expect(run(program).error).toBe(error);
@@ -220,15 +242,13 @@ describe('limits', () => {
 
 	it('finishes every program on the website within the budget that Chrome gives its line', async () => {
 		const measure = await loadMeter(font);
-		const page = fs.readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
-		const programs = page.matchAll(/<pre class="program[^>]*>([^<]*)<\/pre>/g).map(([, code]) => code!.replaceAll('&lt;', '<')).toArray();
+		const programs = websitePrograms();
 		expect(programs.length).toBeGreaterThan(5);
 		expect(programs.filter(program => measure(program).length > program.length)).toEqual([]);
 	});
 
 	it('plays snake on the website', { timeout: 60000 }, async () => {
-		const page = fs.readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
-		const game = page.match(/<pre class="program[^>]*>(local keys = [^<]*)<\/pre>/)![1]!.replaceAll('&lt;', '<');
+		const game = websiteProgram('local keys = ');
 		const play = (keys: string): string[] => run(game.trimEnd().replace(/"\w*"/, () => `"${keys}"`), 3000).output.trimEnd().split('\n');
 		const measure = await loadMeter(font);
 
@@ -245,6 +265,30 @@ describe('limits', () => {
 		expect(play('dddda')[0]).toBe('GAME OVER, score 0');
 		const hundredKeys = 'ddddssaawwdd'.repeat(9).slice(0, 100);
 		expect(measure(game.replace(/"\w*"/, () => `"${hundredKeys}"`)).length).toBeLessThan(game.length);
+	});
+
+	it('walks through the maze on the website', { timeout: 120000 }, async () => {
+		const game = websiteProgram('local k = ');
+		const measure = await loadMeter(font);
+		const withKeys = (keys: string): string => game.replace(/"\w*"/, () => `"${keys}"`);
+		const look = (keys: string): string[] => shaper.run(withKeys(keys)).output.trimEnd().split('\n');
+
+		const corridor = look('wwdd');
+		expect(corridor).toHaveLength(12);
+		expect(corridor[0]).toBe(`████████${' '.repeat(24)}████████`);
+		// walking into a wall and turning all the way round change nothing
+		expect(look('wwwddaaaaaaaa')).toEqual(corridor);
+		const exit = look('wwddwwwaawwwaawwawdwddww');
+		expect(exit[0]).toBe('You may go home.');
+		expect(exit[6]).toContain('◆◆');
+		expect(measure(withKeys('wwddwwwssa'.repeat(10))).length).toBeLessThan(game.length);
+	});
+
+	it.each([
+		['Rust', 'local rust = '],
+		['an interpreter', 'local code = '],
+	])('runs %s on the website', (_, start) => {
+		expect(shaper.run(websiteProgram(start)).output).toBe('42\n');
 	});
 
 	it('stops an endless loop however much budget there is', () => {

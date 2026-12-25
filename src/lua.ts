@@ -20,8 +20,10 @@
  *
  *     start, output, HEAD, control cells, [columns: S registers], END, cells added on demand, tokens with PC, text
  */
+import { ROUND_NUMBERS, listInstructions, listItemInstructions } from './fuse.ts';
 import { FOUND, Machine } from './machine.ts';
 
+import type { Instruction, ItemInstruction } from './fuse.ts';
 import type { ProcRule } from './machine.ts';
 import type {
 	GlyphSet,
@@ -82,7 +84,7 @@ export const PAGE_WIDTH = 80;
 const TAB_WIDTH = 8;
 
 /** Characters to draw with, in the order that Lua sorts them. To Lua, each of these is several bytes. */
-const SHAPES = ['·', '■', '◆', '●'];
+const SHAPES = ['·', '█', '░', '▒', '▓', '■', '◆', '●'];
 export const CHARACTERS = [...Array.from({ length: 95 }, (_, index) => String.fromCodePoint(32 + index)), ...SHAPES];
 /** What a backslash and the character after it stand for. */
 const ESCAPES: Record<string, string> = { 'n': '\n', 't': '\t', '"': '"', '\'': '\'', '\\': '\\' };
@@ -196,23 +198,89 @@ export function rarity(name: string): number {
 
 const range = (count: number): number[] => Array.from({ length: count }, (_, index) => index);
 
-/** Tokens up to this rarity have a rule of their own wherever there is one for each token. */
-const COMMON_TOKEN_RARITY = 4;
+/** How rarely the program counter gets to each kind of token. The first one that fits counts. */
+const KINDS: [kind: RegExp, rarity: number][] = [
+	// not a token, but what is usually on the stack: nothing
+	[/^none$/, 1],
+	// empty blocks have a semicolon in them, and gathering counts on `eof` being common
+	[/^(?:;|eof|endwhile|endcount|else\d)/, 1],
+	// nobody writes these
+	[/^id\d+ := (?:[+-] int0|(?:\*|\/\/|%) int[01])$/, 50],
+	[/^test id\d+ % (?:int|id)\d+ == int0$/, 1.1],
+	[/^id\d+ := \+ int\d$/, 1.1],
+	[/^(?:id\d+|elif\d|[,)]|resume|return|endfunction)$/, 1.3],
+	[/^(?:id\d+ := - int\d|items > .*after|swap .*after)$/, 1.4],
+	[/^(?:count|call|fordo|print (?:id|str))/, 1.5],
+	[/^test id\d+(?: (?:<|>|==|~=) int\d+)?$/, 1.6],
+	[/^id\d+ = (?:int\d+|true|false)$/, 1.6],
+	[/^(?:id\d+, |id\d+ := (?:.* \+ int|[+-] id|\S+ int))/, 2],
+	[/^(?:<|>|<=|>=|==|~=)! /, 5],
+	[/^(?:fold|again|int\d+$|\S+! (?:id|int|e)|[+*(-]$|\.\.$)/, 2],
+	[/^test id\d+ (?:% int|\S+ (?:int|id)\d+$)/, 2.5],
+	[/^(?:id\d+ = id|item|set item|# id|set\d|endfor|repeat|for\d id|retry)/, 3],
+];
+const OTHER_KINDS = 12;
+/** Small numbers are more likely, and so are round ones. */
+const LITERALS: Record<number, number> = { 0: 1.2, 1: 1, 2: 1.2, 3: 1.6, 5: 1.8, 10: 1.7, 15: 2 };
+/** How likely programs are to need a token soon, where lower is more likely. */
+export function likelihood(name: string): number {
+	const [, kind = OTHER_KINDS] = KINDS.find(([pattern]) => pattern.test(name)) ?? [];
+	return name.matchAll(/([a-z]*)(\d+)/g).reduce((product, [, word, digits]) => {
+		const number = Number(digits);
+		if (word === 'int') {
+			return product * (LITERALS[number] ?? 2 + (number / 4));
+		}
+		// what is left is a variable, a string, or how deep a block is, and few programs have blocks in functions
+		const isInFunction = word !== 'id' && word !== 'str' && number >= MAIN_DEPTH;
+		return product * (1 + (0.4 * (isInFunction ? number - MAIN_DEPTH + 2 : number)));
+	}, kind);
+}
+/**
+ * This many tokens have a rule of their own wherever there is one for each token. HarfBuzz tries those one by one, and only
+ * remembers which class a glyph is in for the first 255 classes, which have to be enough for these and for the rows.
+ */
+const COMMON_TOKENS = 170;
+/** Loops up to this rarity go on right after the statement before their end. */
+const MAX_COUNT_RARITY = 8;
+/** Functions that call themselves last can start again instead, if their number and that of their parameter are below this. */
+const REPEATABLE = 6;
+const FOLDS = ['+', '*'];
+/** Multiplying and dividing by one digit is done in place if that digit times the number of the variable plus one is at most this. */
+const MAX_SCALE_RARITY = 12;
+/** Dividing by a variable below 10 only has to look at one digit of each number, if the first number has fewer tens than this. */
+const DIVIDED_TENS = 3;
+/** Two variables have to be this common for that. */
+const MAX_DIVISION_RARITY = 6;
+/** Multiplying and dividing by 10, 100 and so on only moves digits. This is how many zeros there can be. */
+const MAX_ZEROS = 4;
+const MOVING = ['*', '//', '%'];
+/** Loops with a step compare their variable with the limit in place up to this rarity. */
+const MAX_LIMIT_RARITY = 8;
+/** Instructions can divide by literals up to this in one step. */
+const MAX_DIVISOR = 20;
+/** Two variables get lookups of their own for working on both at once, unless their numbers plus one multiply to more than this. */
+const MAX_PAIR_RARITY = 12;
+/** These mark where a block starts for when it has to be skipped, or where one ends. The PC never stops at them. */
+const TRANSPARENT = /^(?:end|branch|exit)\d/;
 
 /**
  * HarfBuzz tries the rules of a lookup one by one, and there are thousands of tokens. So only the common ones get a rule
  * each, and the others are looked up by their row in a grid and then by their column.
  */
 function splitTokens(names: string[], size: number): { common: string[]; rows: string[][]; columns: string[][]; } {
-	const isCommon = (name: string): boolean => rarity(name) <= COMMON_TOKEN_RARITY;
-	const rare = names.entries().filter(([, name]) => !isCommon(name)).toArray();
+	const common = names.toSorted((first, second) => likelihood(first) - likelihood(second)).slice(0, COMMON_TOKENS);
+	const isCommon = new Set(common);
+	const rare = names.entries().filter(([, name]) => !isCommon.has(name)).toArray();
 	const group = (place: (index: number) => number): string[][] => range(size).map(at => rare.filter(([index]) => place(index) === at).map(([, name]) => name));
 	return {
-		common: names.filter(name => isCommon(name)).toSorted((first, second) => rarity(first) - rarity(second)),
+		common,
 		rows: group(index => Math.floor(index / size)),
 		columns: group(index => index % size),
 	};
 }
+
+/** How many of the common tokens are in each region of the PC. About the square root of COMMON_TOKENS takes the fewest tries. */
+const REGION_SIZE = 13;
 
 const numbered = (name: string, count: number): string[] => range(count).map(index => `${name}${index}`);
 /** A value is one cell per column: its type, then its digits from the lowest up. */
@@ -406,6 +474,20 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		]),
 		...JOINED.flatMap(op => [...ints, ...identifiers].map((value): [string, string[]] => [`${direct(op)} ${value}`, [direct(op), value]])),
 	];
+	const instructions = listInstructions(VARIABLES, BLOCK_DEPTH, rarity);
+	const itemInstructions = listItemInstructions(VARIABLES, rarity);
+	const instructionNames = [...instructions, ...itemInstructions].map(({ name }) => name);
+	const instructionSet = new Set(instructionNames);
+	const isInstruction = (name: string): boolean => instructionSet.has(name) || name.startsWith('endcount');
+	/** The end of a loop that counts up by one, with its variable. */
+	const countEnds = depths.map(depth => identifiers.map(name => `endcount${depth} ${name}`));
+	/** Working 10 or a power of it into A, by operator and by how many zeros it has. */
+	const powers = MOVING.map(op => range(MAX_ZEROS).map(index => `${direct(op)} e${index + 1}`));
+	// for a function that starts again instead of calling itself: what it does with its parameter first, and where it starts
+	const folds = FOLDS.flatMap(op => numbered(`fold ${op} id`, REPEATABLE));
+	const [agains, bodies] = [numbered('again', REPEATABLE), numbered('body', REPEATABLE)];
+	// what goes around an instruction that is a condition
+	const [branches, exits, entrances, alternatives] = ['branch', 'exit', 'enter', 'elif'].map(word => numbered(word, BLOCK_DEPTH)) as [string[], string[], string[], string[]];
 	const tokenNames = [...new Set([
 		...ints,
 		...textTokenNames.filter(name => !name.startsWith('first')),
@@ -421,6 +503,18 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...identifiers.flatMap(name => [...numbered('each', BLOCK_DEPTH).map(word => `${word} ${name}`), `of ${name}`]),
 		// an item whose index is only the next token, or that and the sum after it
 		...['item', 'item sum', 'set item', 'set item sum'].flatMap(word => identifiers.map(name => `${word} ${name}`)),
+		...branches,
+		...exits,
+		...entrances,
+		...alternatives,
+		// between the names and the values of a declaration that is being split into one for each name
+		'split',
+		...countEnds.flat(),
+		...powers.flat(),
+		...folds,
+		...agains,
+		...bodies,
+		...instructionNames,
 	])];
 	const defines = numbered('define', VARIABLES);
 	const tokens = new Map(tokenNames.map(name => [name, machine.mark(`token ${name}`)]));
@@ -430,7 +524,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	/** This token, and every one that another token was joined to. */
 	const startingWith = (word: string): string[] => tokenNames.filter(name => name === word || name.startsWith(`${word} `));
 	/** This token, and every one that it was joined to. */
-	const endingWith = (value: string): string[] => tokenNames.filter(name => name === value || name.endsWith(` ${value}`));
+	const endingWith = (value: string): string[] => tokenNames.filter(name => name === value || (name.endsWith(` ${value}`) && !isInstruction(name)));
 
 	// A loop switches its point on while it runs, and jumps back to it.
 	const pointsOff = numbered('point off ', BLOCK_DEPTH).map(name => machine.mark(name));
@@ -477,16 +571,19 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'write..',
 		'write 2',
 		'write 3',
-		...['if', 'while', 'until', 'start', 'limit', 'step', 'each', 'each do'].flatMap(name => numbered(name, BLOCK_DEPTH)),
+		...['if', 'while', 'until', 'start', 'limit', 'step', 'count', 'each', 'each do'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
 	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'copy left', 'copy right', 'write', 'measure', 'take back', 'spread 2', 'spread 3', 'halt'];
-	const programPoints = ['before', ...tokenNames];
+	/** An `elseif` that is up next because no branch before it was taken. Any other one is the end of the branch that was. */
+	const retries = depths.flatMap(depth => ['', ...identifiers.map(name => ` ${name}`)].map(end => `retry${depth}${end}`));
+	const programPoints = ['before', ...retries, ...tokenNames];
 	const control: [name: string, values: readonly string[]][] = [
 		// output goes before this
 		['LINE', ['end']],
-		['MODE', modes],
-		// the current token; the PC is one token ahead
+		// the current token; the PC is one token ahead. Most rules depend on it, and HarfBuzz is quickest to reject those that
+		// need another glyph right after HEAD
 		['TOKEN', programPoints],
+		['MODE', modes],
 		// what to do with the value of the expression being evaluated
 		['THEN', continuations],
 		// the operator on top of the stack, and how high the stack is
@@ -522,6 +619,17 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.addCells(lengths, range(ITEMS + 1).map(String));
 	machine.addCells(['BLOCKS'], range(ARRAYS + 1).map(String));
 	machine.addCells(['TEXTS'], range(TEXTS + 1).map(String));
+	// what the function that is running still has to do with ACC when it returns
+	machine.addCells(['FOLD'], ['none', ...FOLDS]);
+	const nextTokens = splitTokens(programPoints, Math.ceil(Math.sqrt(programPoints.length)));
+	const commonRegions = range(Math.ceil(COMMON_TOKENS / REGION_SIZE)).map(index => nextTokens.common.slice(index * REGION_SIZE, (index + 1) * REGION_SIZE));
+	const regionOf = new Map([...commonRegions, ...nextTokens.rows].flatMap((names) => {
+		// each one is called after the likeliest token in it, which also says how likely the region is
+		const [likeliest] = names.toSorted((first, second) => likelihood(first) - likelihood(second));
+		return names.map(name => [name, likeliest!] as const);
+	}));
+	// HarfBuzz tries every rule for the PC, but it can skip all of those for another region at once
+	machine.addCells(['REGION'], [...new Set(regionOf.values())]);
 	machine.addCells(['PC'], programPoints);
 
 	// A is where values end up and B is the right operand. Programs that need the others get them added to every column,
@@ -533,9 +641,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// what a function returns after its first value
 		'MIDDLE',
 		'LAST',
+		'ACC',
 		...numbered('STEP', BLOCK_DEPTH),
 		...numbered('LIMIT', BLOCK_DEPTH),
-		...numbered('VAR', VARIABLES),
+		// each is added right after S, so the first one ends up last
+		...numbered('VAR', VARIABLES).toReversed(),
 	];
 	const optionalRegisters = ['R', ...stack, ...otherRegisters];
 	// items go last, so that nothing else has to look past them within a column
@@ -557,13 +667,15 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.addCells(sweepCells, range(10).map(String));
 	machine.addGroup(RESULT, ends);
 	const heapCells = [...lengths, 'BLOCKS'];
-	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', 'TEXTS', ...heapCells];
+	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', 'TEXTS', 'FOLD', ...heapCells];
 	machine.layout([
 		...control.map(([name]) => name),
 		targets[0]!,
 		...COLUMNS.flatMap(column => [`S.${column}`, ...registers.map(register => `${register}.${column}`)]),
 		...ends,
 		...optionalCells,
+		// always right before the PC
+		'REGION',
 		'PC',
 	], [
 		...optionalRegisters.flatMap(register => cellsOf(register)),
@@ -592,9 +704,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const operand = { MODE: 'operand' };
 	const operator = { MODE: 'operator' };
 	const seeing = (names: string[]): number[] => names.flatMap(name => machine.cell(name).glyphs);
+	const seeingValues = (names: string[], values: number[]): number[] => names.flatMap(name => values.map(value => machine.cell(name).glyphs[value]!));
+	/** The glyphs for the lowest two digits of a register, which are always there. */
+	const lowCells = (register: string): [ones: number[], tens: number[]] => [machine.cell(`${register}.0`).glyphs, machine.cell(`${register}.1`).glyphs];
 	const pc = seeing(['PC']);
-	const pcAt = (name: string): number => machine.valueGlyphs('PC', name)[0]!;
+	const regions = seeing(['REGION']);
+	/** The PC and its region, for rules that change or move them. */
+	const pcGlyphs = [...regions, ...pc];
+	const pcAt = (name: string): [region: number, point: number] => [machine.valueGlyphs('REGION', regionOf.get(name)!)[0]!, machine.valueGlyphs('PC', name)[0]!];
 	const remove: Lookup = { name: 'delete' };
+	const removePc = (position: number): Rule['actions'] => [[position + 1, remove], [position, remove]];
 	const sequence = (name: string, calls: Lookup[], set?: Record<string, string>): Lookup => machine.proc(name, [{ set, call: calls }]);
 	const assign = memo((change: string) => {
 		const [name, value] = change.split(':') as [string, string];
@@ -645,30 +764,38 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 
 	// The PC sits after the token that will be current next, and its glyph says which one that is. Moving on takes one trip
 	// to the PC: its value becomes the current token and it moves to the token after.
-	const placePc = replace('place PC', [...tokens].map(([name, glyph]) => [glyph, [glyph, pcAt(name)]]));
-	// the end of an `if` does nothing, so the PC never stops there
-	const stepTokens = tokensOf(tokenNames.filter(name => !/^end\d/.test(name)));
+	const placePc = replace('place PC', [...tokens].map(([name, glyph]) => [glyph, [glyph, ...pcAt(name)]]));
+	const stepTokens = tokensOf(tokenNames.filter(name => !TRANSPARENT.test(name)));
 	const switchOn = replace('switch on', pointsOff.map((glyph, depth) => [glyph, [pointsOn[depth]!]]));
+	const toExit = exits.map((name, depth): Rule['actions'] => {
+		const [region, point] = pcAt(name);
+		const change = replace(`to exit ${depth}`, [
+			...regions.map((glyph): [number, number[]] => [glyph, [region]]),
+			...pc.map((glyph): [number, number[]] => [glyph, [point]]),
+		]);
+		return [[0, change], [1, change]];
+	});
 	const switchOff = replace('switch off', pointsOn.map((glyph, depth) => [glyph, [pointsOff[depth]!]]));
-	const advance = raw('advance', [...pc, ...stepTokens, ...pointsOff, spare], range(3).map((points) => {
+	const advance = raw('advance', [...pcGlyphs, ...stepTokens, ...pointsOff, spare], range(3).map((points) => {
 		return {
-			input: [pc, ...range(points).map(() => pointsOff), stepTokens],
-			actions: [[points + 1, placePc], ...range(points).map((index): [number, Lookup] => [index + 1, switchOn]), [0, remove]],
+			input: [regions, pc, ...range(points).map(() => pointsOff), stepTokens],
+			actions: [[points + 2, placePc], ...range(points).map((index): [number, Lookup] => [index + 2, switchOn]), ...removePc(0)],
 		};
 	}));
 	// Code outside loops and functions runs once, so its tokens are deleted on the way, which keeps the PC close to memory.
 	// Whether that is where the PC is depends on what is right before it: memory, or something that only runs once.
 	const once = [...ends, ...optionalCells].flatMap(name => machine.cell(name).glyphs);
-	const branches = tokensOf([...startingWith('elseif0'), 'else0']);
-	const loopEnds = tokensOf(['endwhile0', 'endfor0']);
+	const afterBranch = tokensOf([...startingWith('elseif0'), 'elif0', 'else0']);
+	const outerLoopEnds = ['endwhile0', 'endfor0', ...countEnds[0]!];
+	const loopEnds = tokensOf(outerLoopEnds);
 	const functionEnd = [token('endfunction')];
 	const separator = [token(';')];
-	const passable = tokensOf(tokenNames.filter(name => !/^(?:end\d|define\d|eof$)/.test(name)));
-	const pcPast = replace('PC past', passable.map(glyph => [glyph, [pcAt(tokenNames[glyph - token(tokenNames[0]!)]!)]]));
-	const pass: Rule['actions'] = [[1, pcPast], [0, remove]];
+	const passable = tokensOf(tokenNames.filter(name => !TRANSPARENT.test(name) && !/^(?:define\d|eof$)/.test(name)));
+	const pcPast = replace('PC past', passable.map(glyph => [glyph, pcAt(tokenNames[glyph - token(tokenNames[0]!)]!)]));
+	const pass: Rule['actions'] = [[2, pcPast], ...removePc(0)];
 	const pcNotAt = (names: string[]): GlyphSet => machine.valueGlyphs('PC', programPoints.filter(name => !names.includes(name)));
 	const move = raw('move PC', [
-		...pc,
+		...pcGlyphs,
 		...once,
 		...stepTokens,
 		...pointsOff,
@@ -677,46 +804,62 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...returnPoints,
 		spare,
 	], [
-		{ back: [[...once, ...branches]], input: [pc, passable], actions: pass },
+		{ back: [[...once, ...afterBranch]], input: [regions, pc, passable], actions: pass },
 		// while a loop runs, the PC gets one token past its end, and then goes back
-		{ back: [loopEnds], input: [pcNotAt(['endwhile0', 'endfor0']), passable], actions: pass },
-		{ back: [separator, functionEnd], input: [pc, passable], actions: pass },
-		{ input: [pc], actions: [[0, advance]] },
+		{ back: [loopEnds], input: [regions, pcNotAt(outerLoopEnds), passable], actions: pass },
+		{ back: [separator, functionEnd], input: [regions, pc, passable], actions: pass },
+		{ input: [regions], actions: [[0, advance]] },
 	]);
 	const tokenGrid = machine.grid('TOKEN');
-	const nextTokens = splitTokens(programPoints, tokenGrid.size);
-	const nextInRow = raw('next in row', [machine.head, ...tokenGrid.rows, ...pc], nextTokens.columns.map((points, column): Rule => {
-		return { input: [head, tokenGrid.rows, machine.valueGlyphs('PC', points)], actions: [[1, tokenGrid.toColumn(column)], [2, move]] };
+	const anyToken = seeing(['TOKEN']);
+	const nextInRow = raw('next in row', [...tokenGrid.rows, ...pcGlyphs], nextTokens.columns.map((points, column): Rule => {
+		return { input: [tokenGrid.rows, regions, machine.valueGlyphs('PC', points)], actions: [[0, tokenGrid.toColumn(column)]] };
 	}));
-	const next = machine.proc('next', [
-		...nextTokens.common.map((point): ProcRule => {
-			return { when: { PC: point }, set: { TOKEN: point }, at: { PC: move } };
+	/**
+	 * Makes the token at the PC the current one, and moves the PC unless it is at one of `held`. This starts at TOKEN, because
+	 * there are many rules, and starting at HEAD would make each of them match whatever TOKEN was before.
+	 */
+	const readToken = (name: string, held: string[]): Lookup => raw(name, [...anyToken, ...pcGlyphs], [
+		...new Set([...held, ...nextTokens.common]).values().map((point): Rule => {
+			const index = programPoints.indexOf(point);
+			const actions: Rule['actions'] = [[0, tokenGrid.toRow(Math.floor(index / tokenGrid.size))], [0, tokenGrid.toColumn(index % tokenGrid.size)]];
+			if (!held.includes(point)) {
+				actions.push([1, move]);
+			}
+			return { input: [anyToken, ...pcAt(point).map(glyph => [glyph])], actions };
 		}),
-		...nextTokens.rows.map((points, row): ProcRule => {
-			return { when: { PC: points }, at: { TOKEN: tokenGrid.toRow(row) }, call: [nextInRow] };
+		...nextTokens.rows.keys().filter(row => nextTokens.rows[row]!.length > 0).map((row): Rule => {
+			return { input: [anyToken, machine.valueGlyphs('REGION', regionOf.get(nextTokens.rows[row]![0]!)!)], actions: [[0, tokenGrid.toRow(row)], [0, nextInRow], [1, move]] };
 		}),
 	]);
-	/** Moves forward to one of `stops`, or to whatever comes after one of `lasts`. */
-	const seek = (name: string, stops: string[], lasts: string[]): Lookup => {
-		const past = replace(`past ${name}`, tokensOf(lasts).map(glyph => [glyph, [glyph, pcAt('before')]]));
-		const rules: Rule[] = [{ input: [pc, tokensOf(lasts)], actions: [[1, past], [2, move], [0, remove]] }];
+	const next: Lookup = { name: 'next' };
+	/** The same, for when a statement is done. Then a loop that ends here can go on right away. */
+	const nextStatement: Lookup = { name: 'next statement' };
+	/** Moves forward from the PC to one of `stops`, or to whatever comes after one of `lasts`. */
+	const seekFromPc = (name: string, stops: string[], lasts: string[]): Lookup => {
+		const past = replace(`past ${name}`, tokensOf(lasts).map(glyph => [glyph, [glyph, ...pcAt('before')]]));
+		const rules: Rule[] = [{ input: [regions, pc, tokensOf(lasts)], actions: [[2, past], [3, move], ...removePc(0)] }];
 		if (stops.length > 0) {
-			rules.push({ input: [pc, tokensOf(stops)], actions: [[1, placePc], [0, remove]] });
+			const placeStopped = replace(`PC at ${name}`, stops.map(stop => [token(stop), [token(stop), ...pcAt(stop.replace('elseif', 'retry'))]]));
+			rules.push({ input: [regions, pc, tokensOf(stops)], actions: [[2, placeStopped], ...removePc(0)] });
 		}
-		const fromPc = raw(`${name} from PC`, [...pc, ...tokensOf([...stops, ...lasts])], rules);
-		return sequence(name, [machine.proc(`${name} from HEAD`, [{ at: { PC: fromPc } }]), next]);
+		return raw(`${name} from PC`, [...pcGlyphs, ...tokensOf([...stops, ...lasts])], rules);
 	};
-	const skipBranch = depths.map(depth => seek(`skip branch ${depth}`, startingWith(`elseif${depth}`), [`else${depth}`, `end${depth}`]));
-	const skipBlock = depths.map(depth => seek(`skip block ${depth}`, [], [`end${depth}`]));
+	const seek = (name: string, fromPc: Lookup, then = next): Lookup => sequence(name, [machine.proc(`${name} from HEAD`, [{ at: { REGION: fromPc } }]), then]);
+	const passBranch = depths.map(depth => seekFromPc(`pass branch ${depth}`, startingWith(`elseif${depth}`), [alternatives[depth]!, `else${depth}`, `end${depth}`]));
+	const skipBranch = passBranch.map((fromPc, depth) => seek(`skip branch ${depth}`, fromPc));
+	const skipBlock = depths.map(depth => seek(`skip block ${depth}`, seekFromPc(`pass block ${depth}`, [], [`end${depth}`])));
 	const leaveLoop = depths.map(depth => raw(`leave loop ${depth}`, [machine.head, pointsOn[depth]!], [{ input: [head, [pointsOn[depth]!]], actions: [[1, switchOff]] }]));
 	const exitLoop = depths.map(depth => sequence(`exit loop ${depth}`, [
 		leaveLoop[depth]!,
-		seek(`skip loop ${depth}`, startingWith(`until${depth}`), LOOP_ENDS.map(word => `${word}${depth}`)),
+		seek(`skip loop ${depth}`, seekFromPc(`pass loop ${depth}`, startingWith(`until${depth}`), [...LOOP_ENDS.map(word => `${word}${depth}`), ...countEnds[depth]!]), nextStatement),
 	]));
-	const jumpBack = depths.map(depth => sequence(`jump back ${depth}`, [raw(`PC to loop ${depth}`, [machine.head, pointsOn[depth]!, ...pc], [{
-		input: [head, [pointsOn[depth]!], pc],
-		actions: [[2, remove], [1, replace(`PC at loop ${depth}`, [[pointsOn[depth]!, [pointsOn[depth]!, pcAt('before')]]])], [2, advance]],
-	}]), next]));
+	const nextToken = readToken('read token', []);
+	const jumpBack = depths.map(depth => raw(`jump back ${depth}`, [machine.head, ...anyToken, pointsOn[depth]!, ...pcGlyphs], [{
+		input: [head, anyToken, [pointsOn[depth]!], regions, pc],
+		actions: [...removePc(3), [2, replace(`PC at loop ${depth}`, [[pointsOn[depth]!, [pointsOn[depth]!, ...pcAt('before')]]])], [3, advance], [1, nextToken]],
+	}]));
+	machine.define(next, [{ at: { TOKEN: nextToken } }]);
 
 	// ---- sweeps -----------------------------------------------------------------------------------------------------
 
@@ -808,8 +951,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	});
 	const every = (count: number, first: number, names: string[]): string[] => names.filter((_, index) => index % count === first);
 	const supplied = new Set([stack, items].flatMap(names => every(CELLS_PER_SUPPLY, CELLS_PER_SUPPLY - 1, names)));
-	const supplySpares = raw('supply spares', [machine.head, eof], [
-		{ input: [head, [eof]], actions: [[1, replace('more spares', [[eof, [eof, ...range(SPARES_SUPPLIED).map(() => spare)]]])]] },
+	const [, pcAtEnd] = pcAt('eof');
+	const moreSpares = replace('more spares', [eof, pcAtEnd].map(glyph => [glyph, [glyph, ...range(SPARES_SUPPLIED).map(() => spare)]]));
+	const supplySpares = raw('supply spares', [machine.head, eof, pcAtEnd], [
+		// a search for the PC ends at the first spare, so none can go before it
+		{ input: [head, [eof], [pcAtEnd]], actions: [[2, moreSpares]] },
+		{ input: [head, [eof]], actions: [[1, moreSpares]] },
 	]);
 	/** Adds a cell or register unless it is already there. */
 	const allocate = memo((name: string) => {
@@ -928,7 +1075,20 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const subtractFromB = sweepUp('A = B - A', ['A', 'B'], sumRules(2, (first, second, borrowed) => second - first - borrowed));
 	const complementA = sequence('complement A', [sweepUp('nines', ['A'], sumRules(1, (first, _second, carried) => 9 - first + carried))], { 'S.0': '1' });
 
-	const increment = memo((register: string) => {
+	const shiftDigits = memo((by: number) => replace(`digit + ${by}`, digit.flatMap((glyphs, value) => glyphs
+		.map((glyph, index): [number, number[]] => [glyph, [digit[(value + by + 10) % 10]![index]!]]))));
+	/** Takes one from the digit where this runs, and from the ones above it if that is zero. */
+	const lend = memo((register: string) => {
+		const cells = seeing(cellsOf(register, DIGIT_COLUMNS));
+		const step: Lookup = { name: `lend from ${register}`, filter: cells };
+		step.rules = [
+			{ input: [nonZeroDigit], actions: [[0, shiftDigits(-1)]] },
+			{ input: [digit[0]!, cells], actions: [[1, step], [0, machine.setter(9)]] },
+		];
+		return step;
+	});
+	/** Adds one to the digit where this runs, and to the ones above it if that carries. */
+	const incrementDigit = memo((register: string) => {
 		const cells = seeing(cellsOf(register, DIGIT_COLUMNS));
 		const step: Lookup = { name: `increment digit of ${register}`, filter: [...cells, ...columnEnd] };
 		step.rules = [
@@ -936,6 +1096,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ input: [digit[9]!, cells], actions: [[1, step], [0, machine.setter(0)]] },
 			{ input: [digit[9]!, columnEnd], actions: [[1, bump], [0, machine.setter(0)]] },
 		];
+		return step;
+	});
+	const increment = memo((register: string) => {
+		const step = incrementDigit(register);
 		return machine.proc(`increment ${register}`, [
 			{ when: { [`${register}.0`]: '9' }, at: { [`${register}.0`]: step }, call: [settle(register)] },
 			{ at: { [`${register}.0`]: step } },
@@ -974,7 +1138,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const shift = memo((register: string) => sweepDown(`shift ${register}`, [register], shiftRules));
 
 	// Multiplying or dividing by one digit takes a single sweep, which carries the tens or the remainder along.
-	const timesDigit = memo((times: number) => sweepUp(`A *= ${times}`, ['A'], range(10).flatMap(value => range(times).flatMap((carried): Rule[] => {
+	const timesRules = range(10).map(times => range(10).flatMap(value => range(times).flatMap((carried): Rule[] => {
 		const total = (value * times) + carried;
 		const actions: Rule['actions'] = [];
 		if (carried > 0) {
@@ -987,29 +1151,31 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			actions.push([2, machine.setter(Math.floor(total / 10))]);
 		}
 		return actions.length > 0 ? [{ input: [sweep[carried]!, digit[value]!, sweep[0]!], actions }] : [];
-	}))));
-	/** Divides A by one digit and leaves the remainder in S.0. If only that matters, A becomes 0 instead of the quotient. */
-	const byDigit = (sign: string, keepsQuotient: boolean): (divisor: number) => Lookup => memo((divisor: number) => sweepDown(
-		`A ${sign}= ${divisor}`,
-		['A'],
-		range(10).flatMap(value => range(divisor).flatMap((carried): Rule[] => {
-			const total = (10 * carried) + value;
-			const quotient = keepsQuotient ? Math.floor(total / divisor) : 0;
-			const actions: Rule['actions'] = [];
-			if (carried > 0) {
-				actions.push([2, machine.setter(0)]);
-			}
-			if (quotient !== value) {
-				actions.push([1, machine.setter(quotient)]);
-			}
-			if (total % divisor > 0) {
-				actions.push([0, machine.setter(total % divisor)]);
-			}
-			return actions.length > 0 ? [{ input: [sweep[0]!, digit[value]!, sweep[carried]!], actions }] : [];
-		})),
-	));
-	const divideByDigit = byDigit('//', true);
-	const moduloDigit = byDigit('%', false);
+	})));
+	/** Multiplies a register by one digit, and adds what is in S.0. That has to be less than the digit. */
+	const timesDigit = (register: string, times: number): Lookup => sweepUp(`${register} *= ${times}`, [register], timesRules[times]!);
+	const timesA = memo((times: number) => timesDigit('A', times));
+	const quotientRules = (keepsQuotient: boolean): Rule[][] => range(10).map(divisor => range(10).flatMap(value => range(divisor).flatMap((carried): Rule[] => {
+		const total = (10 * carried) + value;
+		const quotient = keepsQuotient ? Math.floor(total / divisor) : 0;
+		const actions: Rule['actions'] = [];
+		if (carried > 0) {
+			actions.push([2, machine.setter(0)]);
+		}
+		if (quotient !== value) {
+			actions.push([1, machine.setter(quotient)]);
+		}
+		if (total % divisor > 0) {
+			actions.push([0, machine.setter(total % divisor)]);
+		}
+		return actions.length > 0 ? [{ input: [sweep[0]!, digit[value]!, sweep[carried]!], actions }] : [];
+	})));
+	const [divideRulesFor, moduloRulesFor] = [quotientRules(true), quotientRules(false)] as [Rule[][], Rule[][]];
+	/** Divides a register by one digit and leaves the remainder in S.0. */
+	const divideDigit = (register: string, divisor: number): Lookup => sweepDown(`${register} //= ${divisor}`, [register], divideRulesFor[divisor]!);
+	const divideByDigit = memo((divisor: number) => divideDigit('A', divisor));
+	/** The same, but A becomes 0 instead of the quotient. */
+	const moduloDigit = memo((divisor: number) => sweepDown(`A %= ${divisor}`, ['A'], moduloRulesFor[divisor]!));
 	const takeRemainder = memo((register: string) => machine.proc(`${register} = remainder`, NON_ZERO.map((value) => {
 		return { when: { 'S.0': value }, set: { 'S.0': '0', [`${register}.0`]: value } };
 	})));
@@ -1021,7 +1187,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		if (times === 0) {
 			return [clear('A')];
 		}
-		return times === 1 ? [] : [timesDigit(times), settle('A')];
+		return times === 1 ? [] : [timesA(times), settle('A')];
 	};
 	const multiplyColumn = memo((column: number) => machine.proc(`multiply ${column}`, range(10).flatMap((times): ProcRule[] => {
 		const adds = times === 0 ? [] : [...range(times).map(() => add('R,A')), settle('R')];
@@ -1060,6 +1226,18 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		clear('R'),
 		byWidth('divide each digit', width => range(width).toReversed().map(column => divideColumn(column))),
 	], { [STARTED]: NO });
+	// With as many digits as there are, B goes into A less than ten times, and then taking it off that often is quicker.
+	const takeOff = range(10).map((count): Lookup => {
+		return { name: `take off ${count}` };
+	});
+	for (const [count, lookup] of takeOff.entries()) {
+		machine.define(lookup, [{
+			call: [subtract('A,B'), machine.proc(`took off ${count}`, [
+				{ when: { [RESULT]: NON_ZERO }, set: { [RESULT]: '0' }, call: [add('A,B'), assign(`${RESULT}:0`)] },
+				{ call: takeOff.slice(count + 1, count + 2) },
+			])],
+		}]);
+	}
 	const divideBoth = ifDigits('divide by B', 'B', 1, [divideLong], [
 		allocate('R'),
 		clear('R'),
@@ -1108,10 +1286,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// rounds down, so a negative quotient with a remainder is one lower
 		{ set: setType('neg'), call: [divideBoth, ifDigits('round down', 'R', 0, [increment('A')], [normalize])] },
 	]));
+	const remainderLong = sequence('remainder long', divideUnlessLess('remainder of A,B', [], [divideLong, copyDigits('R>A')]));
 	const modulo = guardZero('A %= B', machine.proc('modulo signed', [
 		{
 			when: { [typeOfA]: INT, [typeOfB]: INT },
-			call: [ifDigits('A %= positive B', 'B', 1, divideUnlessLess('remainder of A,B', [], [divideLong, copyDigits('R>A')]), [
+			call: [ifDigits('A %= positive B', 'B', 1, [byWidth('remainder by width', width => [machine.proc(`remainder at ${width}`, [
+				{ when: { [`B.${width - 1}`]: NON_ZERO }, call: [takeOff[0]!] },
+				{ call: [remainderLong] },
+			])])], [
 				machine.proc('A %= digit', whenDigit('B.0', value => [moduloDigit(value), takeRemainder('A')], 1)),
 			])],
 		},
@@ -1444,7 +1626,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return { when: { DEPTH: String(depth + 1) }, call: [copy(`STACK${depth}>A`)] };
 	}));
 
-
 	// ---- printing ---------------------------------------------------------------------------------------------------
 
 	const writeDigit = memo((value: number) => writeText(String(value)));
@@ -1460,7 +1641,26 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 	);
 	const digitPrinters = range(DIGITS).map(column => printDigit(column));
-	const printInteger = sequence('print integer', [byWidth('print digits', width => digitPrinters.slice(0, width).toReversed())], { [STARTED]: NO });
+	const [onesOfA, tensOfA] = lowCells('A');
+	/** Prints the last two digits in one go. */
+	const printPair = (stop: GlyphSet[]): Rule[] => range(100).map((value): Rule => {
+		const [ones, tens] = [value % 10, Math.floor(value / 10)];
+		const isShort = stop.length > 0 && tens === 0;
+		return {
+			input: [head, [line], [onesOfA[ones]!], [tensOfA[tens]!], ...stop],
+			actions: isShort ? [[1, writeDigit(ones)]] : [[1, writeDigit(tens)], [2, writeDigit(ones)]],
+		};
+	});
+	const lastDigits = [machine.head, line, ...onesOfA, ...tensOfA];
+	const printLong = sequence('print long integer', [
+		byWidth('print digits', width => digitPrinters.slice(INITIAL_DIGITS, width).toReversed()),
+		raw('print last digits', lastDigits, printPair([])),
+	], { [STARTED]: NO });
+	const printInteger = raw('print integer', [
+		...lastDigits,
+		...seeingValues(cellsOf('A', DIGIT_COLUMNS.slice(INITIAL_DIGITS)), range(10).slice(1)),
+		...columnEnd,
+	], [...printPair([columnEnd]), { input: [head], actions: [[0, printLong]] }]);
 	const writeString = strings.map((name, index) => write(name, [references[index]!]));
 	const printString = strings.map((name, index) => machine.proc(`print ${name}`, [{ at: { LINE: writeString[index]! } }]));
 	const arrayIs = (array: number): Record<string, string | string[]> => {
@@ -1485,7 +1685,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// ---- values -----------------------------------------------------------------------------------------------------
 
 	const loadVariable = memo((register: string) => machine.proc(`load variable to ${register}`, slots.map((slot) => {
-		return { when: { TOKEN: endingWith(`id${slot}`) }, call: [copy(`VAR${slot}>${register}`)] };
+		return { when: { TOKEN: [...endingWith(`id${slot}`), ...retries.filter(name => name.endsWith(` id${slot}`))] }, call: [copy(`VAR${slot}>${register}`)] };
 	})));
 	const clearRest = memo((register: string) => ifDigits(`clear rest of ${register}`, register, INITIAL_DIGITS, [
 		sweepUp(`clear ${register} above`, [register], clearRules, String(INITIAL_DIGITS)),
@@ -1532,10 +1732,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	/** Compares the limit with the variable, so LESS means that a loop that counts up has gone past it. */
 	const compareLimit = memo((names: string) => {
 		const [limit, variable] = names.split(',') as [string, string];
-		return machine.proc(`compare ${names} signed`, [
-			{ when: { [type(limit)]: INT, [type(variable)]: INT }, call: [compare(names)] },
-			{ call: [allocate('B'), copy(`${limit}>A`), copy(`${variable}>B`), compareAB] },
-		]);
+		const slow: ProcRule = { call: [allocate('B'), copy(`${limit}>A`), copy(`${variable}>B`), compareAB] };
+		// loops in functions are rarer, but not because they are deeper
+		const isCommon = rarity(names.replace(/[5-8]/, depth => String(Number(depth) - MAIN_DEPTH))) <= MAX_LIMIT_RARITY;
+		return machine.proc(`compare ${names} signed`, isCommon
+			? [{ when: { [type(limit)]: INT, [type(variable)]: INT }, call: [compare(names)] }, slow]
+			: [slow]);
 	});
 	const checkStep = (name: string, depth: number, go: Lookup, stop: Lookup): Lookup => machine.proc(`${name} with step ${depth}`, [
 		{ when: { [type(`STEP${depth}`)]: INT, [RESULT]: LESS }, set: { [RESULT]: EQUAL }, call: [stop] },
@@ -1554,7 +1756,35 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { [type(`VAR${slot}`)]: INT }, call: [increment(`VAR${slot}`)] },
 		{ call: [allocate('B'), copy(`VAR${slot}>A`), clear('B'), machine.proc('B := 1', [{ set: { ...setType('int', 'B'), 'B.0': '1' } }]), operations['+']!, copy(`A>VAR${slot}`)] },
 	]));
-	const finishLoop = depths.map(depth => sequence(`finish loop ${depth}`, [leaveLoop[depth]!, next]));
+	const finishLoop = depths.map(depth => sequence(`finish loop ${depth}`, [leaveLoop[depth]!, nextStatement]));
+	const stepUp = machine.proc('step up', slots.map((slot): ProcRule => {
+		const register = `VAR${slot}`;
+		const [ones, tens] = lowCells(register);
+		const isInt = machine.valueGlyphs(type(register), INT);
+		return {
+			when: { TOKEN: countEnds.map(names => names[slot]!) },
+			call: [raw(`step up ${slot}`, [machine.head, ...isInt, ...ones, ...tens], [
+				{ input: [head, isInt, ones.slice(0, 9)], actions: [[2, bump]] },
+				{ input: [head, isInt, ones, tens.slice(0, 9)], actions: [[3, bump], [2, machine.setter(0)]] },
+				{ input: [head], actions: [[0, countUp(slot)]] },
+			])],
+		};
+	}));
+	/** Takes one from the number of times that a loop still has to run, or ends it if that is zero. */
+	const countDown = (name: string, depth: number, stop: Lookup[]): Lookup => {
+		const register = `LIMIT${depth}`;
+		const [ones, tens] = lowCells(register);
+		const higher = seeingValues(cellsOf(register, DIGIT_COLUMNS.slice(INITIAL_DIGITS)), range(10).slice(1));
+		const go: Rule['actions'] = [[0, stepUp], [0, jumpBack[depth]!]];
+		const lendFrom = lend(register);
+		return raw(`${name} ${depth}`, [machine.head, ...ones, ...tens, ...higher, ...columnEnd], [
+			{ input: [head, ones.slice(1)], actions: [[1, shiftDigits(-1)], ...go] },
+			{ input: [head, ones, tens.slice(1)], actions: [[2, shiftDigits(-1)], [1, machine.setter(9)], ...go] },
+			{ input: [head, ones, tens, higher], actions: [[1, lendFrom], ...go] },
+			{ input: [head], actions: inOrder(stop) },
+		]);
+	};
+
 	const repeatEach = depths.map((depth): Lookup => {
 		return { name: `repeat each ${depth}` };
 	});
@@ -1570,26 +1800,50 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			])];
 		}, [{ when: { [loopVariables[depth]!]: slots.map(slot => ofArray(slot)) }, call: [repeatEach[depth]!] }]);
 	});
-	// the innermost loop is the deepest one that is switched on
-	let breakLoop = raise('syntax');
-	for (const depth of depths) {
-		if (depth === MAIN_DEPTH) {
-			breakLoop = machine.proc('break outside functions', [
+	const leaveMarked = machine.proc('leave marked loop', exits.map((name, depth) => {
+		return { when: { PC: name }, call: [exitLoop[depth]!] };
+	}));
+	// loops that are done are switched off, so the nearest one that is not is the innermost
+	const markInnermost = raw('mark innermost loop', [...pcGlyphs, ...pointsOn], depths.map((depth): Rule => {
+		return { back: [[pointsOn[depth]!]], input: [regions, pc], actions: toExit[depth]! };
+	}));
+	const breakLoop = sequence('break', [
+		machine.proc('find loop to leave', [{ at: { REGION: markInnermost } }]),
+		machine.proc('leave loop from inside', [
+			{ when: { PC: exits.slice(0, MAIN_DEPTH) }, call: [machine.proc('break outside functions', [
 				{ when: { LEVEL: range(CALL_DEPTH + 1).slice(1).map(String) }, call: [raise('syntax')] },
-				{ call: [breakLoop] },
-			]);
-		}
-		breakLoop = raw(`break ${depth}`, [machine.head, pointsOn[depth]!, ...pc], [
-			{ input: [head, [pointsOn[depth]!]], actions: [[0, exitLoop[depth]!]] },
-			{ input: [head, pc], actions: [[0, breakLoop]] },
-		]);
-	}
+				{ call: [leaveMarked] },
+			])] },
+			{ when: { PC: exits }, call: [leaveMarked] },
+			{ call: [raise('syntax')] },
+		]),
+	]);
+	const quickEnds = countEnds.map(names => names.filter(name => rarity(name) <= MAX_COUNT_RARITY));
+	const quickBlockEnds = depths.map(depth => [`else${depth}`, alternatives[depth]!].filter(name => nextTokens.common.includes(name)));
+	const quickWhileEnds = depths.map(depth => [`endwhile${depth}`].filter(name => nextTokens.common.includes(name)));
+	const quickExits = exits.slice(0, MAIN_DEPTH);
+	// these always lead somewhere else, so the PC does not have to go past them first
+	const leadTo = (names: string[], call: Lookup[]): ProcRule[] => (names.length > 0 ? [{ when: { TOKEN: names }, call }] : []);
+	const nextStatementToken = readToken('read statement', [...quickExits, ...quickEnds.flat(), ...quickBlockEnds.flat(), ...quickWhileEnds.flat()]);
+	const goOnFromEnd = machine.proc('go on from end', depths.flatMap(depth => [
+		// after the last time there is one more step, to get past the end
+		...leadTo(quickEnds[depth]!, [countDown('count down before', depth, [leaveLoop[depth]!, next, nextStatement])]),
+		...leadTo(quickBlockEnds[depth]!, [skipBlock[depth]!]),
+		...leadTo(quickWhileEnds[depth]!, [jumpBack[depth]!]),
+		...leadTo(quickExits.slice(depth, depth + 1), [exitLoop[depth]!]),
+	]));
+	machine.define(nextStatement, [{ at: { TOKEN: nextStatementToken }, call: [goOnFromEnd] }]);
+	/** Leaves how many more times a loop runs in place of its limit, which is in A. */
+	const enterCount = depths.map(depth => machine.proc(`enter count ${depth}`, [
+		{ when: { [typeOfA]: NEG }, call: [exitLoop[depth]!] },
+		{ call: [copy(`A>LIMIT${depth}`), nextStatement] },
+	]));
 
 	// ---- functions --------------------------------------------------------------------------------------------------
 
 	// Arguments go on the stack like the left side of an operator does. The call then swaps each one with the variable that
 	// is the parameter, and returning puts the old values back, which is what lets a function call itself.
-	const skipFunction = seek('skip function', [], ['endfunction']);
+	const skipFunction = seek('skip function', seekFromPc('pass function', [], ['endfunction']));
 	const decided = saved.flatMap(cell => machine.valueGlyphs(cell, DECIDED));
 	/** Calls on the side of an `and` or `or` that does not matter are evaluated without running the function. */
 	const ifMatters = (name: string, yes: Lookup[], no: Lookup[]): Lookup => raw(name, [machine.head, ...decided, ...pc], [
@@ -1674,10 +1928,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const jumpTo = slots.map(slot => raw(`jump to function ${slot}`, [machine.head, token(defines[slot]!), eof], [
 		{
 			input: [head, [token(defines[slot]!)]],
-			actions: [[1, replace(`PC at function ${slot}`, [[token(defines[slot]!), [token(defines[slot]!), pcAt('before')]]])], [2, advance]],
+			actions: [[1, replace(`PC at function ${slot}`, [[token(defines[slot]!), [token(defines[slot]!), ...pcAt('before')]]])], [2, advance]],
 		},
 		// everything after this still expects a PC
-		{ input: [head, [eof]], actions: [[1, replace('PC at end', [[eof, [eof, pcAt('eof')]]])], [0, raise('call')]] },
+		{ input: [head, [eof]], actions: [[1, replace('PC at end', [[eof, [eof, ...pcAt('eof')]]])], [0, raise('call')]] },
 	]));
 	const jump = machine.proc('jump to function', [
 		...slots.map((slot): ProcRule => {
@@ -1729,7 +1983,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.define(setParameters, [
 		{ when: { TOKEN: identifiers }, call: [fillMissing, setParameter, next, setParameters] },
 		{ when: { TOKEN: ',' }, call: [next, setParameters] },
-		{ when: { TOKEN: ')' }, call: [next] },
+		{ when: { TOKEN: [')', ...bodies] }, call: [next] },
 		syntaxError,
 	]);
 	const findFrame = machine.proc('find first argument', [CALLS, ...LATER_ARGUMENTS].flatMap((marker, later) => range(STACK_DEPTH - later).map((first) => {
@@ -1739,7 +1993,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			call: [allocate(restores[first]!), assign(`${restores[first]!}:${LAST}`)],
 		};
 	})));
-	const canCall = continuations.filter(name => !functionDepths.some(depth => ['start', 'limit', 'step', 'each'].some(part => name === `${part}${depth}`)));
+	const canCall = continuations.filter(name => !functionDepths.some(depth => ['start', 'limit', 'step', 'count', 'each'].some(part => name === `${part}${depth}`)));
 	const enterFunction = machine.proc('enter function', [
 		{
 			when: { THEN: canCall },
@@ -1752,7 +2006,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 						call: [
 							...keepContinuation,
 							...(level === 0 ? [] : [holdLoops[level]!]),
-							machine.proc(`leave PC ${level}`, [{ at: { PC: replace(`return point ${level}`, pc.map(glyph => [glyph, [returnPoints[level]!]])) } }]),
+							machine.proc(`leave PC ${level}`, [{ at: { REGION: remove, PC: replace(`return point ${level}`, pc.map(glyph => [glyph, [returnPoints[level]!]])) } }]),
 							jump,
 							assign('TOP:none'),
 							next,
@@ -1796,10 +2050,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return { when: { DEPTH: String(depth + 1) }, call: [lookup] };
 	}));
 	/** Goes back to where the function was called, with the value in A. */
-	const returnValue = machine.proc('return value', [
+	const goBack = machine.proc('go back', [
 		...levels.map((level): ProcRule => {
 			const point = [returnPoints[level]!];
-			const placeReturned = replace(`PC at return point ${level}`, [[returnPoints[level]!, [pcAt('before')]]]);
+			const placeReturned = replace(`PC at return point ${level}`, [[returnPoints[level]!, pcAt('before')]]);
 			return {
 				when: { LEVEL: String(level + 1) },
 				set: { ...operator, LEVEL: String(level) },
@@ -1807,9 +2061,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 					releaseLoops[level]!,
 					restoreVariables,
 					...restoreContinuation,
-					raw(`PC to return point ${level}`, [machine.head, ...point, ...pc], [
-						{ input: [head, point, pc], actions: [[2, remove], [1, placeReturned], [1, advance]] },
-						{ input: [head, pc, point], actions: [[2, placeReturned], [2, advance], [1, remove]] },
+					raw(`PC to return point ${level}`, [machine.head, ...point, ...pcGlyphs], [
+						{ input: [head, point, regions, pc], actions: [...removePc(2), [1, placeReturned], [1, advance]] },
+						{ input: [head, regions, pc, point], actions: [[3, placeReturned], [3, advance], ...removePc(1)] },
 					]),
 					next,
 				],
@@ -1818,6 +2072,25 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// returning from the program itself ends it
 		{ set: { MODE: 'halt' } },
 	]);
+	// `return n * f(n - 1)` multiplies ACC by `n` and starts again, so the first value that gets returned is the last factor
+	const returnValue = machine.proc('return value', [
+		...FOLDS.map((op): ProcRule => {
+			return {
+				when: { FOLD: op },
+				set: { FOLD: 'none' },
+				call: [allocate('B'), copy('A>B'), copy('ACC>A'), operations[op]!, machine.proc('return folded', [...raiseErrors, { call: [goBack] }])],
+			};
+		}),
+		{ call: [goBack] },
+	]);
+	const startAgain = agains.map((name, index): ProcRule => {
+		const body = token(bodies[index]!);
+		const placeBefore = replace(`PC at body ${index}`, [[body, [body, ...pcAt('before')]]]);
+		return {
+			when: { TOKEN: name },
+			call: [raw(`start again ${index}`, [machine.head, body, ...pcGlyphs], [{ input: [head, [body], regions, pc], actions: [...removePc(2), [1, placeBefore], [2, advance], [0, nextStatement]] }])],
+		};
+	});
 
 	// ---- several values ---------------------------------------------------------------------------------------------
 
@@ -1832,6 +2105,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const nextValue = [pushBinary, next];
 	const tooManyValues: ProcRule = { call: [raise('values')] };
 	const finishReturn = machine.proc('finish return', [
+		// only the first value counts for these
+		{ when: { FOLD: FOLDS }, call: [returnValue] },
 		{ when: { THEN: 'return', TOKEN: ',' }, set: { ...operand, THEN: 'return 2' }, call: nextValue },
 		{ when: { THEN: 'return 2', TOKEN: ',' }, set: { ...operand, THEN: 'return 3' }, call: nextValue },
 		{ when: { TOKEN: ',' }, ...tooManyValues },
@@ -2415,7 +2690,17 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 		{ set: { [itemVariables[depth]!]: 'none' } },
 	]));
+	const runInstruction: Lookup = { name: 'instruction' };
+	/** Takes the first value of a loop's variable, which is in it already, from the limit in A. */
+	const takeStart: Lookup = { name: 'take start' };
+	const repeatCount = depths.map(depth => countDown('count down', depth, [finishLoop[depth]!]));
+	const storeFold = machine.proc('store fold', [...raiseErrors, { call: [copy('A>ACC'), nextStatement] }]);
+	/** Adds the parameter to A, or multiplies A by it. */
+	const foldParameter: Lookup = { name: 'fold parameter' };
 	const runStatement = machine.proc('statement', [
+		...depths.map((depth): ProcRule => {
+			return { when: { TOKEN: countEnds[depth]! }, call: [repeatCount[depth]!] };
+		}),
 		...slots.map((slot): ProcRule => {
 			return { when: { TOKEN: `set${slot}` }, set: { ...operand, THEN: 'single', TARGET0: String(slot) }, call: [next] };
 		}),
@@ -2423,14 +2708,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: 'local' }, set: { MODE: 'local' }, call: [next] },
 		{
 			when: { TOKEN: identifiers.map(name => `print ${name}`) },
-			call: [loadVariable('A'), machine.proc('print variable', [...raiseErrors, { when: isJoined('A'), set: { TOKEN: ')', THEN: 'print()' }, call: [writeJoined] }, { call: [printValue, endLine, next] }])],
+			call: [loadVariable('A'), machine.proc('print variable', [...raiseErrors, { when: isJoined('A'), set: { TOKEN: ')', THEN: 'print()' }, call: [writeJoined] }, { call: [printValue, endLine, nextStatement] }])],
 		},
 		...strings.map((name, index): ProcRule => {
-			return { when: { TOKEN: `print ${name}` }, call: [printString[index]!, endLine, next] };
+			return { when: { TOKEN: `print ${name}` }, call: [printString[index]!, endLine, nextStatement] };
 		}),
 		{ when: { TOKEN: 'print' }, set: { MODE: 'print' }, call: [next] },
 		{ when: { TOKEN: 'print(' }, set: { ...operand, THEN: 'print()' }, call: [next] },
-		{ when: { TOKEN: ';' }, call: [next] },
+		{ when: { TOKEN: ';' }, call: [nextStatement] },
 		{ when: { TOKEN: 'eof' }, set: { MODE: 'halt' } },
 		{ when: { TOKEN: 'break' }, call: [breakLoop] },
 		{ when: { TOKEN: [...CALLS, 'table.remove('] }, set: { ...operand, THEN: 'discard' } },
@@ -2445,8 +2730,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: 'resume' }, call: [next] },
 		{ when: { TOKEN: 'return' }, set: { ...operand, THEN: 'return' }, call: [next] },
 		{ when: { TOKEN: ['leave', 'endfunction'] }, set: setType('nil'), call: [returnValue] },
+		...startAgain,
+		{ when: { TOKEN: folds, FOLD: FOLDS }, call: [copy('ACC>A'), foldParameter, storeFold] },
+		...FOLDS.map((op): ProcRule => {
+			return { when: { TOKEN: folds.filter(name => name.startsWith(`fold ${op}`)) }, call: [allocate('FOLD'), assign(`FOLD:${op}`), allocate('ACC'), loadVariable('A'), storeFold] };
+		}),
 		...depths.flatMap((depth): ProcRule[] => [
 			...startCondition('if', depth),
+			...startCondition('retry', depth, 'if'),
 			...startCondition('while', depth),
 			...startCondition('until', depth),
 			{ when: { TOKEN: `repeat${depth}` }, call: [...(depth < MAIN_DEPTH ? [] : [checkReentry[depth - MAIN_DEPTH]!]), next] },
@@ -2471,7 +2762,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				};
 			}),
 			{ when: { TOKEN: `do${depth}` }, call: [next] },
-			{ when: { TOKEN: [`else${depth}`, ...startingWith(`elseif${depth}`)] }, call: [skipBlock[depth]!] },
+			{ when: { TOKEN: [`else${depth}`, alternatives[depth]!, ...startingWith(`elseif${depth}`)] }, call: [skipBlock[depth]!] },
 			{ when: { TOKEN: `endwhile${depth}` }, call: [jumpBack[depth]!] },
 			{ when: { TOKEN: `endfor${depth}` }, call: [repeatLoop[depth]!] },
 		]),
@@ -2560,7 +2851,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { THEN: 'print..', [typeOfA]: notText }, call: [raise('concat')] },
 		{ when: { TOKEN: ',' }, set: { ...operand, THEN: 'print' }, call: [printValue, print(' '), next] },
 		{ when: { TOKEN: '..' }, set: { ...operand, THEN: 'print..' }, call: [printValue, next] },
-		{ when: { TOKEN: ')' }, set: statement, call: [printValue, endLine, next] },
+		{ when: { TOKEN: ')' }, set: statement, call: [printValue, endLine, nextStatement] },
 		syntaxError,
 	]);
 	const finishWrite = machine.proc('finish write', [
@@ -2592,7 +2883,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{
 			when: { [typeOfA]: typed(...FALSY), TOKEN: 'then' },
 			set: statement,
-			call: [skipBranch[depth]!, machine.proc(`try elseif ${depth}`, startCondition('elseif', depth, 'if'))],
+			call: [skipBranch[depth]!],
 		},
 		{ when: { TOKEN: 'then' }, set: statement, call: [next] },
 		syntaxError,
@@ -2603,10 +2894,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		syntaxError,
 	]));
 	// everything before the PC is done once an outermost loop is, and an end like that of other loops says so
-	const endRepeat = replace('end repeat', pc.map(glyph => [glyph, [token('endwhile0'), glyph]]));
+	const endRepeat = replace('end repeat', regions.map(glyph => [glyph, [token('endwhile0'), glyph]]));
 	const finishUntil = depths.map(depth => machine.proc(`finish until ${depth}`, [
 		{ when: { [typeOfA]: typed(...FALSY) }, set: statement, call: [jumpBack[depth]!] },
-		{ set: statement, call: [leaveLoop[depth]!], ...((depth === 0) && { at: { PC: endRepeat } }) },
+		{ set: statement, call: [leaveLoop[depth]!], ...((depth === 0) && { at: { REGION: endRepeat } }) },
 	]));
 	const notANumber: ProcRule = { when: { [typeOfA]: NOT_NUMBER }, call: [raise('loop')] };
 	const finishStart = depths.map(depth => machine.proc(`finish start ${depth}`, [
@@ -2618,6 +2909,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		notANumber,
 		{ when: { TOKEN: ',' }, set: { ...operand, THEN: `step${depth}` }, call: [copy(`A>LIMIT${depth}`), next] },
 		{ when: { TOKEN: `fordo${depth}` }, set: statement, call: [copy(`A>LIMIT${depth}`), enterLoop[depth]!] },
+		syntaxError,
+	]));
+	const finishCount = depths.map(depth => machine.proc(`finish count ${depth}`, [
+		notANumber,
+		{ when: { TOKEN: `fordo${depth}` }, set: statement, call: [takeStart, enterCount[depth]!] },
 		syntaxError,
 	]));
 	const finishStep = depths.map(depth => machine.proc(`finish step ${depth}`, [
@@ -2662,7 +2958,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { THEN: 'return' }, call: [machine.proc('finish first value', [{ when: { TOKEN: ',' }, call: [finishReturn] }, { call: [returnValue] }])] },
 		{ when: { THEN: 'discard' }, call: [machine.proc('finish discard', [{ ...discardNext, call: [next] }, { set: statement }])] },
 		{ when: { THEN: 'insert' }, call: [machine.proc('finish insert', [{ when: { TOKEN: ',' }, set: operand, call: [openWrite, next] }, syntaxError])] },
-		...Object.entries({ 'assign': finishTarget, 'if': finishIf, 'while': finishWhile, 'until': finishUntil, 'start': finishStart, 'limit': finishLimit, 'step': finishStep, 'each': finishEach, 'each do': finishEachDo })
+		...Object.entries({ 'assign': finishTarget, 'if': finishIf, 'while': finishWhile, 'until': finishUntil, 'start': finishStart, 'limit': finishLimit, 'count': finishCount, 'step': finishStep, 'each': finishEach, 'each do': finishEachDo })
 			.flatMap(([name, lookups]) => lookups.map((lookup, index): ProcRule => {
 				return { when: { THEN: `${name}${index}` }, call: [lookup] };
 			})),
@@ -2681,13 +2977,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// clearing the rest of it and then looking through it for the digits that are not there.
 	const higherDigits = DIGIT_COLUMNS.slice(1).flatMap(column => machine.valueGlyphs(`A.${column}`, NON_ZERO));
 	const digitsOfA = seeing(cellsOf('A', DIGIT_COLUMNS));
-	const shiftDigits = memo((by: number) => replace(`digit + ${by}`, digit.flatMap((glyphs, value) => glyphs
-		.map((glyph, index): [number, number[]] => [glyph, [digit[(value + by + 10) % 10]![index]!]]))));
-	const lend: Lookup = { name: 'lend', filter: digitsOfA };
-	lend.rules = [
-		{ input: [nonZeroDigit], actions: [[0, shiftDigits(-1)]] },
-		{ input: [digit[0]!, digitsOfA], actions: [[1, lend], [0, machine.setter(9)]] },
-	];
 	const carry: Lookup = { name: 'carry', filter: [...digitsOfA, ...columnEnd] };
 	carry.rules = [
 		{ input: [digit.slice(0, 9).flat()], actions: [[0, bump]] },
@@ -2747,7 +3036,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		if (op === '-' && value > 0) {
 			return [
 				{ input: [head, isInt, digitsFrom(value, 9)], actions: [[2, shiftDigits(-value)]] },
-				{ input: [head, isInt, digitsOfA, higherDigits], actions: [[2, passOn(`borrow ${value}`, -value, lend)]] },
+				{ input: [head, isInt, digitsOfA, higherDigits], actions: [[2, passOn(`borrow ${value}`, -value, lend('A'))]] },
 				...range(value).map((first): Rule => {
 					return { input: [head, isInt, digit[first]!], actions: [[2, machine.setter(value - first)], [1, setTypeTo('neg')]] };
 				}),
@@ -2763,22 +3052,55 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return [];
 	};
 	const loadLiteral = range(10).map(value => sequence(`load literal ${value}`, [allocate('B'), sequence(`B = ${value}`, [clearRest('B'), loadDigits('B')], { ...setType('int', 'B'), ...twoDigits(value, 'B') })]));
-	const withLiteral = memo((op: string) => machine.proc(`${op} literal`, range(10).map((value): ProcRule => {
+	/** Works a digit into A. */
+	const applyLiteral = Object.fromEntries(JOINED.map(op => [op, range(10).map((value): Lookup[] => {
 		const slow = [loadLiteral[value]!, operations[op]!];
 		const rules = literalRules(op, value);
+		return rules.length === 0 ? slow : [raw(`A ${op} ${value}`, literalView, [...rules, { input: [head], actions: inOrder(slow) }])];
+	})]));
+	const withLiteral = memo((op: string) => machine.proc(`${op} literal`, range(10).map((value): ProcRule => {
 		return {
 			when: { TOKEN: `${direct(op)} int${value}` },
 			call: [next, machine.proc(`${op} ${value}`, [
 				// the literal goes on
-				{ when: { TOKEN: numbered('digit', 10) }, call: slow },
-				{ call: rules.length === 0 ? slow : [raw(`A ${op} ${value}`, literalView, [...rules, { input: [head], actions: inOrder(slow) }])] },
+				{ when: { TOKEN: numbered('digit', 10) }, call: [loadLiteral[value]!, operations[op]!] },
+				{ call: applyLiteral[op]![value]! },
 			])],
 		};
 	})));
+	const shiftDown = sweepUp('shift down A', ['A'], [
+		...unequalPairs.map(([first, second]): Rule => {
+			return { input: [columnStart, digit[first]!, columnStart, digit[second]!], actions: [[1, machine.setter(second)]] };
+		}),
+		{ input: [columnStart, nonZeroDigit, columnEnd], actions: [[1, machine.setter(0)]] },
+	]);
+	const addZero = (register: string): Lookup[] => [makeRoom(register), shift(register), assign(`${register}.0:0`)];
+	const applyPower = MOVING.flatMap((op, row) => range(MAX_ZEROS).map((index): ProcRule => {
+		const zeros = index + 1;
+		const slow: ProcRule = { call: [loadLiteral[1]!, ...range(zeros).flatMap(() => addZero('B')), operations[op]!] };
+		const lowest = range(zeros).flatMap(column => machine.valueGlyphs(`A.${column}`, NON_ZERO));
+		const divided = range(zeros).map(() => shiftDown);
+		const quick: Record<string, ProcRule[]> = {
+			'*': [{ when: { [typeOfA]: NUMBER }, call: range(zeros).flatMap(() => addZero('A')) }],
+			'//': [
+				{ when: { [typeOfA]: INT }, call: divided },
+				// rounds down, which is away from zero
+				{
+					when: { [typeOfA]: NEG },
+					call: [raw(`A //= e${zeros}`, [machine.head, ...lowest], [
+						{ input: [head, lowest], actions: inOrder([...divided, increment('A')]) },
+						{ input: [head], actions: inOrder([...divided, normalize]) },
+					])],
+				},
+			],
+			'%': [{ when: { [typeOfA]: INT }, call: [sweepUp(`clear A from ${zeros}`, ['A'], clearRules, String(zeros))] }],
+		};
+		return { when: { TOKEN: powers[row]![index]! }, call: [machine.proc(`A ${op}= e${zeros}`, [...quick[op]!, slow]), next] };
+	}));
 	/** What a comparison comes to when the operands are the other way round. */
 	const mirrored: Record<string, string> = { '<': '>', '>': '<', '<=': '>=', '>=': '<=', '==': '==', '~=': '~=' };
-	const loadVariableB = [allocate('B'), loadVariable('B')];
-	const withVariable = memo((op: string) => machine.proc(`${op} variable`, slots.map((slot): ProcRule => {
+	/** Works a variable into A. */
+	const applyVariable = Object.fromEntries(JOINED.map(op => [op, slots.map((slot): Lookup => {
 		const variable = `VAR${slot}`;
 		const bothInts = { [type(variable)]: INT, [typeOfA]: INT };
 		let quick: ProcRule[] = [];
@@ -2789,7 +3111,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		} else if (op in mirrored) {
 			quick = [{ when: bothInts, call: [compare(`${variable},A`), setTruth(mirrored[op]!)] }];
 		}
-		const slow = [...loadVariableB, operations[op]!];
+		const slow = [allocate('B'), copy(`${variable}>B`), operations[op]!];
 		if (op === '*') {
 			quick = [{
 				when: { [type(variable)]: NUMBER, [typeOfA]: INT },
@@ -2807,19 +3129,556 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 				])])],
 			}];
 		}
-		return {
-			when: { TOKEN: `${direct(op)} id${slot}` },
-			call: [machine.proc(`A ${op}= ${variable}`, [...quick, { call: slow }]), next],
-		};
+		return machine.proc(`A ${op}= ${variable}`, [...quick, { call: slow }]);
+	})]));
+	const withVariable = memo((op: string) => machine.proc(`${op} variable`, slots.map((slot): ProcRule => {
+		return { when: { TOKEN: `${direct(op)} id${slot}` }, call: [applyVariable[op]![slot]!, next] };
+	})));
+	machine.define(foldParameter, FOLDS.flatMap(op => range(REPEATABLE).map((slot): ProcRule => {
+		return { when: { TOKEN: `fold ${op} id${slot}` }, call: [applyVariable[op]![slot]!] };
 	})));
 	machine.define(addToIndex, ['+', '-'].flatMap((op): ProcRule[] => [
 		{ when: { TOKEN: ints.slice(0, 10).map(name => `${direct(op)} ${name}`) }, call: [withLiteral(op)] },
 		{ when: { TOKEN: identifiers.map(name => `${direct(op)} ${name}`) }, call: [withVariable(op)] },
 	]));
-	const joinedRules = (top: Record<string, string>): ProcRule[] => JOINED.flatMap(op => [
+	const withPower = machine.proc('power literal', applyPower);
+	const joinedRules = (top: Record<string, string>): ProcRule[] => [{ when: { ...top, TOKEN: powers.flat() }, call: [withPower] }, ...JOINED.flatMap((op): ProcRule[] => [
 		{ when: { ...top, TOKEN: ints.slice(0, 10).map(name => `${direct(op)} ${name}`) }, call: [withLiteral(op)] },
 		{ when: { ...top, TOKEN: identifiers.map(name => `${direct(op)} ${name}`) }, call: [withVariable(op)] },
+	])];
+
+	// ---- instructions -----------------------------------------------------------------------------------------------
+
+	// Each of these does a whole statement (see fuse.ts), and then the PC only has to move once. The common cases work on the
+	// variables where they are. Everything else goes through A and B like it does for other statements.
+	const isTest = ({ target }: Instruction): boolean => target === undefined;
+	const isPlain = ({ loop, moved }: Instruction): boolean => loop === undefined && moved === undefined;
+	const instructionsWhere = (matches: (instruction: Instruction) => boolean): string[] => instructions.filter(instruction => matches(instruction)).map(({ name }) => name);
+	/** Runs something for the instructions that match, if there are any. */
+	const forInstructions = (matches: (instruction: Instruction) => boolean, call: Lookup[], set?: Record<string, string>): ProcRule[] => {
+		const names = instructionsWhere(matches);
+		return names.length > 0 ? [{ when: { TOKEN: names }, set, call }] : [];
+	};
+	machine.define(takeStart, slots.map((slot) => {
+		return { when: { TARGET0: String(slot) }, call: [applyVariable['-']![slot]!] };
+	}));
+	const passBlock = raw('pass block', [...pcGlyphs, ...tokensOf([...branches, ...exits])], depths.flatMap((depth): Rule[] => [
+		{ back: [[token(branches[depth]!)]], input: [regions], actions: [[0, passBranch[depth]!]] },
+		// the start of a loop is before the PC, so leaving one has to start at HEAD
+		{ back: [[token(exits[depth]!)]], input: [regions, pc], actions: toExit[depth]! },
+	]));
+	const notTaken = raw('block not taken', [machine.head, ...anyToken, ...pcGlyphs], [{
+		input: [head, anyToken, regions],
+		actions: [[2, passBlock], [1, nextStatementToken], [0, goOnFromEnd]],
+	}]);
+	const branchOn = (holds: boolean): Rule['actions'] => [[0, holds ? nextStatement : notTaken]];
+
+	const loadFirst = machine.proc('load first', [
+		...slots.flatMap(slot => forInstructions(({ first }) => first === `id${slot}`, [copy(`VAR${slot}>A`)])),
+		...ints.flatMap((name, value) => forInstructions(({ first }) => first === name, [clearRest('A')], { ...setType('int'), ...twoDigits(value) })),
+		...['true', 'false', 'nil'].flatMap(word => forInstructions(({ first }) => first === word, [], setType(word))),
 	]);
+	/** Later variables come first in memory. These get lookups for both at once. */
+	const variablePairs = slots.flatMap(high => slots.slice(0, high).filter(low => (high + 1) * (low + 1) <= MAX_PAIR_RARITY).map(low => [high, low] as const));
+	const applyStep = range(2).map((index) => {
+		const isStep = (op: string, matches: (operand: string) => boolean) => ({ steps }: Instruction): boolean => {
+			const step = steps[index];
+			return step !== undefined && step[0] === op && matches(step[1]);
+		};
+		// comparing with a round number only gets here if it is an error, and then any number will do
+		const loadLiteralOfStep = machine.proc(`load literal of step ${index}`, ints.flatMap((name, value) => forInstructions(
+			({ steps }) => steps[index]?.[1] === name || (value === 99 && ROUND_NUMBERS.has(steps[index]?.[1] ?? '')),
+			[clearRest('B')],
+			{ ...setType('int', 'B'), ...twoDigits(value, 'B') },
+		)));
+		return machine.proc(`step ${index}`, JOINED.flatMap(op => forInstructions(isStep(op, () => true), [machine.proc(`step ${index} ${op}`, [
+			...range(10).flatMap(value => forInstructions(isStep(op, operand => operand === `int${value}`), applyLiteral[op]![value]!)),
+			...slots.flatMap(slot => forInstructions(isStep(op, operand => operand === `id${slot}`), [applyVariable[op]![slot]!])),
+			...forInstructions(isStep(op, operand => ints.indexOf(operand) > 9 || ROUND_NUMBERS.has(operand)), [allocate('B'), loadLiteralOfStep, operations[op]!]),
+		])])));
+	}) as [Lookup, Lookup];
+	const decideTest = machine.proc('decide test', [
+		...raiseErrors,
+		{ when: { [typeOfA]: typed(...FALSY) }, call: [notTaken] },
+		{ call: [nextStatement] },
+	]);
+	const storeResult = machine.proc('store result', [
+		...raiseErrors,
+		...slots.flatMap(slot => forInstructions(({ target, moved }) => target === slot && moved === undefined, [copy(`A>VAR${slot}`), nextStatement])),
+		...variablePairs.flatMap(pair => [pair, pair.toReversed()] as [number, number][]).flatMap(([to, from]) => forInstructions(
+			({ moved, target }) => moved === to && target === from,
+			[copy(`VAR${from}>VAR${to}`), copy(`A>VAR${from}`), nextStatement],
+		)),
+	]);
+	// knowing the variable already saves looking it up at both ends
+	const isInPlace = ({ first, steps, target }: Instruction, slot: number): boolean => target === slot && first === `id${slot}` && steps.length === 1;
+	const inPlaceThroughA = slots.map(slot => [copy(`VAR${slot}>A`), applyStep[0], machine.proc(`store into ${slot}`, [
+		...raiseErrors,
+		{ call: [copy(`A>VAR${slot}`), nextStatement] },
+	])]);
+	const throughA = machine.proc('instruction through A', [
+		...slots.flatMap(slot => forInstructions(instruction => isInPlace(instruction, slot), inPlaceThroughA[slot]!)),
+		...[true, false].flatMap(isDecision => range(3).flatMap(count => forInstructions(
+			instruction => isTest(instruction) === isDecision && instruction.steps.length === count,
+			[loadFirst, ...applyStep.slice(0, count), isDecision ? decideTest : storeResult],
+		))),
+	]);
+
+	// These rules match a digit in any register, and the filter picks which one, so all variables share them.
+	const instructionToken = seeing(['TOKEN']);
+	const isInstructionFor = (matches: (instruction: Instruction) => boolean): GlyphSet => machine.valueGlyphs('TOKEN', instructionsWhere(matches));
+	/** Cells of any register that hold one of these values. Rules pack better when their sets of glyphs do not overlap. */
+	const inColumns = (columns: string[], values = range(10)): GlyphSet => registers.flatMap(register => seeingValues(cellsOf(register, columns), values));
+	const isIntType = inColumns(['type'], [TYPES.indexOf('int')]);
+	// HarfBuzz only gives up on a rule for free if one of the first two glyphs is wrong, so those have to be the telling ones.
+	// A type that is almost always the same does not tell much, which is why some lookups only see the others.
+	const oddTypes = TYPES.keys().filter(index => index !== TYPES.indexOf('int')).toArray();
+	const isNegType = inColumns(['type'], [TYPES.indexOf('neg')]);
+	const isHigher = inColumns(DIGIT_COLUMNS.slice(INITIAL_DIGITS), range(10).slice(1));
+	const viewOf = (register: string, columns: string[], hasHigher = false): GlyphSet => {
+		const view = [machine.head, ...instructionToken, ...seeing(cellsOf(register, columns))];
+		if (hasHigher) {
+			view.push(...seeingValues(cellsOf(register, DIGIT_COLUMNS.slice(INITIAL_DIGITS)), range(10).slice(1)), ...columnEnd);
+		}
+		return view;
+	};
+	/** Digits in one column, in parts, because a rule with many of them at once cannot be packed together with others. */
+	const digitParts = (column: number, values: number[]): GlyphSet[] => range(Math.ceil(values.length / 4)).map(part => inColumns([String(column)], values.slice(4 * part, 4 * (part + 1))));
+	const otherwise: Rule = { input: [head], actions: [[0, throughA]] };
+
+	const isLiteralTest = (instruction: Instruction): boolean => isTest(instruction) && instruction.steps.length === 1 && ints.includes(instruction.steps[0]![1]);
+	const literalOf = ({ steps }: Instruction): number => ints.indexOf(steps[0]![1]);
+	const onesRules = COMPARISONS.flatMap(op => range(10).flatMap((ones) => {
+		const names = isInstructionFor(instruction => isLiteralTest(instruction) && instruction.steps[0]![0] === op && literalOf(instruction) % 10 === ones);
+		return [true, false].flatMap(holds => digitParts(0, range(10).filter(value => comparisons[op]!(value, ones) === holds))
+			.map((values): Rule => {
+				return { input: [head, names, values], actions: branchOn(holds) };
+			}));
+	}));
+	const compareOnes = machine.proc('compare ones', slots.flatMap(slot => forInstructions(
+		instruction => isLiteralTest(instruction) && instruction.first === `id${slot}`,
+		[raw(`compare ones of ${slot}`, viewOf(`VAR${slot}`, ['0']), onesRules)],
+	)));
+	const tensRules = [
+		// most literals are small, so those go first
+		...range(10).flatMap(tens => COMPARISONS.flatMap((op): Rule[] => {
+			const holds = comparisons[op]!;
+			const matches = (instruction: Instruction): boolean => isLiteralTest(instruction) && instruction.steps[0]![0] === op && Math.floor(literalOf(instruction) / 10) === tens;
+			if (instructionsWhere(matches).length === 0) {
+				return [];
+			}
+			const names = isInstructionFor(matches);
+			return [
+				...digitParts(1, range(10).slice(tens + 1)).map((values): Rule => {
+					return { input: [head, names, values], actions: branchOn(holds(1, 0)) };
+				}),
+				...digitParts(1, range(tens + 1)).map((values): Rule => {
+					return { input: [head, names, values, isHigher], actions: branchOn(holds(1, 0)) };
+				}),
+				{ input: [head, names, inColumns(['1'], [tens])], actions: [[0, compareOnes]] },
+				...digitParts(1, range(tens)).map((values): Rule => {
+					return { input: [head, names, values], actions: branchOn(holds(0, 1)) };
+				}),
+				{ input: [head, names, isNegType], actions: branchOn(holds(0, 1)) },
+			];
+		})),
+		otherwise,
+	];
+
+	// Comparing with 100 or 1,000 only takes a look at how long the number is.
+	const roundRules: Rule[] = [
+		...([['<', true], ['>=', false]] as const).flatMap(([op, isShorter]) => {
+			const names = isInstructionFor(({ steps }) => steps[0]?.[0] === op && ROUND_NUMBERS.has(steps[0]![1]));
+			return [
+				{ input: [head, names, isNegType], actions: branchOn(isShorter) },
+				{ input: [head, names, isIntType, isHigher], actions: branchOn(!isShorter) },
+				{ input: [head, names, isIntType], actions: branchOn(isShorter) },
+			];
+		}),
+		otherwise,
+	];
+	const compareRound = (slot: number, length: number): Lookup => {
+		const register = `VAR${slot}`;
+		return raw(`compare ${slot} with ${length} zeros`, [
+			machine.head,
+			...instructionToken,
+			...seeing([type(register)]),
+			...seeingValues(cellsOf(register, DIGIT_COLUMNS.slice(length)), range(10).slice(1)),
+			...columnEnd,
+		], roundRules);
+	};
+
+	const isRemainderTest = (instruction: Instruction): boolean => isTest(instruction) && instruction.steps.length === 2 && ints.includes(instruction.steps[0]![1]);
+	const remainderTests = range(MAX_DIVISOR + 1).slice(2).flatMap(divisor => ([['==', 0], ['~=', 0], ['==', 1]] as const).map(([op, remainder]) => {
+		return { divisor, op, remainder };
+	}));
+	// HarfBuzz tries rules one by one, except that it goes straight to the ones for the first glyph. So HEAD says which test it is.
+	const testGlyphs = remainderTests.map((_, index) => machine.opcodes[index + 1]!);
+	const [toHead, ...toTests] = machine.opcodeSetters as [Lookup, ...Lookup[]];
+	const remainderRules = [
+		...remainderTests.flatMap(({ divisor, op, remainder }, index): Rule[] => {
+			const ones = (tens: number, holds: boolean): GlyphSet[] => digitParts(0, range(10).filter(value => comparisons[op]!(((10 * tens) + value) % divisor, remainder) === holds));
+			const rule = (values: GlyphSet, holds: boolean, rest: GlyphSet[]): Rule => {
+				return { input: [[testGlyphs[index]!], isIntType, values, ...rest], actions: [[0, toHead], ...branchOn(holds)] };
+			};
+			// the higher digits do not matter to these
+			if (10 % divisor === 0) {
+				return [true, false].flatMap(holds => ones(0, holds).map(values => rule(values, holds, [])));
+			}
+			return range(10).flatMap(tens => [true, false].flatMap(holds => ones(tens, holds).map(values => rule(values, holds, [inColumns(['1'], [tens]), columnEnd]))));
+		}),
+		{ input: [testGlyphs], actions: [[0, toHead], [0, throughA]] } satisfies Rule,
+	];
+	const startRemainder = (slot: number): Lookup => {
+		const test = raw(`remainder at ${slot}`, [...testGlyphs, ...viewOf(`VAR${slot}`, ['type', '0', '1'], true).filter(glyph => glyph !== machine.head && !instructionToken.includes(glyph))], remainderRules);
+		return raw(`remainder of ${slot}`, [machine.head, ...instructionToken, ...seeing(['THEN'])], remainderTests.map(({ divisor, op, remainder }, index): Rule => {
+			const names = isInstructionFor(instruction => isRemainderTest(instruction) && literalOf(instruction) === divisor && instruction.steps[1]![0] === op && instruction.steps[1]![1] === `int${remainder}`);
+			return { input: [head, names], actions: [[0, toTests[index]!], [0, test]] };
+		}));
+	};
+
+	const isBump = ({ first, steps, target }: Instruction, op: string): boolean => first === `id${target}` && steps.length === 1 && steps[0]![0] === op && ints.includes(steps[0]![1]);
+	const carryOn = machine.proc('carry on', slots.flatMap((slot) => {
+		const register = `VAR${slot}`;
+		const digits = seeing(cellsOf(register, DIGIT_COLUMNS));
+		return forInstructions(({ target }) => target === slot, [
+			raw(`carry from ones of ${slot}`, [machine.head, ...digits], [{ input: [head, digits, digits], actions: [[2, incrementDigit(register)]] }]),
+			settle(register),
+		]);
+	}));
+	const bumpRules: Rule[] = [
+		...range(10).toSorted((first, second) => Number(first === 0) - Number(second === 0)).flatMap((value): Rule[] => {
+			const [added, taken] = ['+', '-'].map(op => isInstructionFor(instruction => isBump(instruction, op) && literalOf(instruction) === value)) as [GlyphSet, GlyphSet];
+			const shifted = (by: number): [number, Lookup][] => (by === 0 ? [] : [[2, shiftDigits(by)]]);
+			return [
+				...digitParts(0, range(10 - value)).map((ones): Rule => {
+					return { input: [head, added, ones], actions: [...shifted(value), [0, nextStatement]] };
+				}),
+				...digitParts(0, range(10).slice(10 - value)).flatMap((ones): Rule[] => [
+					{ input: [head, added, ones, inColumns(['1'], range(9))], actions: [[3, bump], ...shifted(value), [0, nextStatement]] },
+					{ input: [head, added, ones], actions: [...shifted(value), [0, carryOn], [0, nextStatement]] },
+				]),
+				...digitParts(0, range(10).slice(value)).map((ones): Rule => {
+					return { input: [head, taken, ones], actions: [...shifted(-value), [0, nextStatement]] };
+				}),
+				...digitParts(0, range(value)).map((ones): Rule => {
+					return { input: [head, taken, ones, inColumns(['1'], range(10).slice(1))], actions: [[3, shiftDigits(-1)], ...shifted(-value), [0, nextStatement]] };
+				}),
+			];
+		}),
+		otherwise,
+	];
+
+	// `n = 3 * n + 1` takes one sweep, because what it adds can go in like a carry does
+	const scaleOf = ({ first, steps, target }: Instruction, slot: number): { op: string; by: number; added: number; } | undefined => {
+		const [step, added] = steps;
+		const by = step ? ints.indexOf(step[1]) : -1;
+		const more = added ? ints.indexOf(added[1]) : 0;
+		if (target !== slot || first !== `id${slot}` || !step || !['*', '//'].includes(step[0]) || by < 2 || by > 9 || more >= by || by * (slot + 1) > MAX_SCALE_RARITY) {
+			return undefined;
+		}
+		return { op: step[0], by, added: more };
+	};
+	const scaleRules = slots.flatMap((slot): ProcRule[] => {
+		const register = `VAR${slot}`;
+		const scales = (op: string, by: number) => (instruction: Instruction): boolean => {
+			const scale = scaleOf(instruction, slot);
+			return scale?.op === op && scale.by === by;
+		};
+		const scaleBy = machine.proc(`scale ${slot}`, range(10).slice(2).flatMap(by => [
+			...forInstructions(scales('*', by), [timesDigit(register, by), settle(register), nextStatement]),
+			...forInstructions(scales('//', by), [divideDigit(register, by), assign('S.0:0'), nextStatement]),
+		]));
+		const startScale = machine.proc(`start scale ${slot}`, [
+			...range(10).flatMap(added => forInstructions(instruction => scaleOf(instruction, slot)?.added === added, [scaleBy], { 'S.0': String(added) })
+				.map((rule) => {
+					return { ...rule, when: { ...rule.when, [type(register)]: INT } };
+				})),
+			{ call: [throughA] },
+		]);
+		return forInstructions(instruction => scaleOf(instruction, slot) !== undefined, [startScale]);
+	});
+
+	const isConstant = ({ first }: Instruction): boolean => !identifiers.includes(first);
+	const [anyType, anyOnes, anyTens] = ['type', '0', '1'].map(column => inColumns([column])) as [GlyphSet, GlyphSet, GlyphSet];
+	const constantRules: Rule[] = [
+		...['true', 'false', 'nil'].map((word): Rule => {
+			return { input: [head, isInstructionFor(({ first }) => first === word), anyType], actions: [[2, setTypeTo(word)], [0, nextStatement]] };
+		}),
+		// it only sees higher digits that are not zero
+		{ input: [head, instructionToken, anyType, anyOnes, anyTens, isHigher], actions: [[0, throughA]] },
+		...ints.map((name, value): Rule => {
+			return {
+				input: [head, isInstructionFor(({ first }) => first === name), anyType, anyOnes, anyTens],
+				actions: [[2, setTypeTo('int')], [3, machine.setter(value % 10)], [4, machine.setter(Math.floor(value / 10))], [0, nextStatement]],
+			};
+		}),
+	];
+
+	const bothInts = (high: number, low: number): ProcRule['when'] => {
+		return { [type(`VAR${high}`)]: INT, [type(`VAR${low}`)]: INT };
+	};
+	const itemsWhere = (matches: (instruction: ItemInstruction) => boolean): string[] => itemInstructions.filter(instruction => matches(instruction)).map(({ name }) => name);
+	const decideOrder = machine.proc('decide order', COMPARISONS.flatMap(op => [true, false].flatMap((isHighFirst): ProcRule[] => {
+		const TOKEN = instructionsWhere((instruction) => {
+			const { first, steps } = instruction;
+			if (!isTest(instruction) || steps.length !== 1 || steps[0]![0] !== op || !identifiers.includes(steps[0]![1])) {
+				return false;
+			}
+			const isFirstHigher = identifiers.indexOf(first) > identifiers.indexOf(steps[0]![1]);
+			return isFirstHigher === isHighFirst;
+		});
+		// later items come first in memory too
+		if (!isHighFirst) {
+			TOKEN.push(...itemsWhere(instruction => instruction.op === op));
+		}
+		const holds = OUTCOMES[isHighFirst ? op : mirrored[op]!]!;
+		return [
+			{ when: { TOKEN, [RESULT]: holds }, set: { [RESULT]: EQUAL }, call: [nextStatement] },
+			{ when: { TOKEN }, set: { [RESULT]: EQUAL }, call: [notTaken] },
+		];
+	})));
+	/** Adds two numbers and moves on, like `a, b = b, a + b` does. The sum goes to one of them, and what that was to the other. */
+	const sumAndMove = (isSumSecond: boolean): Rule[] => pairs.flatMap(([first, second]) => [0, 1].map((carried): Rule => {
+		const total = first + second + carried;
+		const actions: Rule['actions'] = [
+			[0, machine.setter(0)],
+			[1, machine.setter(isSumSecond ? second : total % 10)],
+			[2, machine.setter(isSumSecond ? total % 10 : first)],
+		];
+		if (total > 9) {
+			actions.push([3, bump]);
+		}
+		return { input: [sweep[carried]!, digit[first]!, digit[second]!, anySweep], actions };
+	}));
+	const [sumToSecond, sumToFirst] = [sumAndMove(true), sumAndMove(false)];
+	const pairRules = variablePairs.flatMap(([high, low]): ProcRule[] => {
+		const [first, second] = [`VAR${high}`, `VAR${low}`];
+		const isPair = (one: string, other: string): boolean => one === `id${high}` && other === `id${low}`;
+		const quick = (name: string, calls: Lookup[]): Lookup[] => [machine.proc(name, [{ when: bothInts(high, low), call: calls }, { call: [throughA] }])];
+		const isMove = (one: number, other: number) => ({ moved, target }: Instruction): boolean => moved === one && target === other;
+		const isSum = ({ first: start, steps, target }: Instruction): boolean => start === `id${target}` && steps.length === 1 && steps[0]![0] === '+';
+		return [
+			...forInstructions(
+				instruction => isTest(instruction) && instruction.steps.length === 1 && (isPair(instruction.first, instruction.steps[0]![1]) || isPair(instruction.steps[0]![1], instruction.first)),
+				quick(`compare ${first} and ${second}`, [compare(`${first},${second}`), decideOrder]),
+			),
+			...forInstructions(
+				instruction => isSum(instruction) && isPair(instruction.first, instruction.steps[0]![1]),
+				quick(`${first} += ${second}`, [add(`${first},${second}`), settle(first), nextStatement]),
+			),
+			...forInstructions(
+				instruction => isSum(instruction) && isPair(instruction.steps[0]![1], instruction.first),
+				quick(`${second} += ${first}`, [sweepUp(`${second} += ${first}`, [first, second], addToSecond), settle(second), nextStatement]),
+			),
+			...forInstructions(isMove(high, low), quick(`move ${second} to ${first}`, [sweepUp(`${second} to ${first}`, [first, second], sumToSecond), settle(second), nextStatement])),
+			...forInstructions(isMove(low, high), quick(`move ${first} to ${second}`, [sweepUp(`${first} to ${second}`, [first, second], sumToFirst), settle(first), nextStatement])),
+		];
+	});
+
+	// Whether one variable divides another can be read off their digits, if both are below 100.
+	const isZeroTest = ({ steps }: Instruction, op: string): boolean => steps.length === 2 && steps[1]![0] === op && steps[1]![1] === 'int0' && identifiers.includes(steps[0]![1]);
+	const [ifDivides, ifNot] = [true, false].map(divides => machine.proc(`divides ${divides}`, [
+		...forInstructions(instruction => isZeroTest(instruction, '=='), [divides ? nextStatement : notTaken]),
+		...forInstructions(instruction => isZeroTest(instruction, '~='), [divides ? notTaken : nextStatement]),
+	])) as [Lookup, Lookup];
+	// HarfBuzz only gives up on a rule for free if one of the first two glyphs is wrong, so those have to be the telling ones
+	const divideRules = (isHighFirst: boolean): Rule[] => {
+		const digitsOf = (value: number): [ones: GlyphSet, tens: GlyphSet] => [inColumns(['0'], [value % 10]), inColumns(['1'], [Math.floor(value / 10)])];
+		const rule = (dividend: [GlyphSet, GlyphSet], divisor: [GlyphSet, GlyphSet], action: Lookup): Rule => {
+			const [first, second] = isHighFirst ? [dividend, divisor] : [divisor, dividend];
+			return { input: [head, first[0], second[0], first[1], second[1], columnEnd], actions: [[0, action]] };
+		};
+		const nonZero = range(10).slice(1);
+		return [
+			...range(100).slice(1).flatMap(divisor => range(100).filter(value => value % divisor === 0).map(value => rule(digitsOf(value), digitsOf(divisor), ifDivides))),
+			rule([anyOnes, anyTens], [inColumns(['0'], nonZero), anyTens], ifNot),
+			rule([anyOnes, anyTens], [anyOnes, inColumns(['1'], nonZero)], ifNot),
+			otherwise,
+		];
+	};
+	const [divideHigh, divideLow] = [divideRules(true), divideRules(false)];
+	/** For a divisor below 10, and a first number that has these tens. The ones of both are all that is left to look at. */
+	const divideOnes = (isHighFirst: boolean, tens: number): Rule[] => [
+		...range(10).slice(1).flatMap(divisor => [true, false].flatMap(divides => digitParts(0, range(10).filter(ones => Object.is(((10 * tens) + ones) % divisor, 0) === divides))
+			.map((ones): Rule => {
+				const other = inColumns(['0'], [divisor]);
+				return { input: [head, ...(isHighFirst ? [ones, other] : [other, ones])], actions: [[0, divides ? ifDivides : ifNot]] };
+			}))),
+		otherwise,
+	];
+	const onesOfDivision = [true, false].map(isHighFirst => range(DIVIDED_TENS).map(tens => divideOnes(isHighFirst, tens)));
+	const divisionRules = variablePairs.flatMap(([high, low]) => [true, false].flatMap((isHighFirst) => {
+		const [dividend, divisor] = isHighFirst ? [high, low] : [low, high];
+		const names = [`VAR${high}`, `VAR${low}`];
+		const higher = seeingValues(names.flatMap(name => cellsOf(name, DIGIT_COLUMNS.slice(INITIAL_DIGITS))), range(10).slice(1));
+		const divideBoth = raw(`${dividend} by ${divisor}`, [machine.head, ...seeing(names.flatMap(name => cellsOf(name, ['0', '1']))), ...higher, ...columnEnd], isHighFirst ? divideHigh : divideLow);
+		let divide = divideBoth;
+		if ((high + 1) * (low + 1) <= MAX_DIVISION_RARITY) {
+			divide = raw(`tens of ${dividend} by ${divisor}`, [machine.head, ...seeing(names.map(name => `${name}.1`)), ...higher, ...columnEnd], [
+				...range(DIVIDED_TENS).map((tens): Rule => {
+					const columns = [inColumns(['1'], [tens]), inColumns(['1'], [0])];
+					const ones = raw(`ones of ${dividend} by ${divisor} after ${tens}`, [machine.head, ...seeing(names.map(name => `${name}.0`))], onesOfDivision[isHighFirst ? 0 : 1]![tens]!);
+					return { input: [head, ...(isHighFirst ? columns : columns.toReversed()), columnEnd], actions: [[0, ones]] };
+				}),
+				{ input: [head], actions: [[0, divideBoth]] },
+			]);
+		}
+		return forInstructions(
+			instruction => instruction.first === `id${dividend}` && instruction.steps[0]?.[1] === `id${divisor}` && COMPARISONS.some(op => isZeroTest(instruction, op)),
+			[machine.proc(`remainder of ${dividend} by ${divisor}`, [
+				{ when: bothInts(high, low), call: [divide] },
+				{ call: [throughA] },
+			])],
+		);
+	}));
+
+	// Neighbours in an array. The quick way compares or swaps them where they are, for the first two blocks of items.
+	const forItems = (matches: (instruction: ItemInstruction) => boolean, call: Lookup[]): ProcRule[] => {
+		const names = itemsWhere(matches);
+		return names.length > 0 ? [{ when: { TOKEN: names }, call }] : [];
+	};
+	const loadArray = machine.proc('load array of items', slots.flatMap(slot => forItems(({ array }) => array === slot, [copy(`VAR${slot}>A`)])));
+	const loadPlace = [-1, 0, 1].map(offset => sequence(`load place ${offset}`, [
+		machine.proc('load index of items', slots.flatMap(slot => forItems(({ index }) => index === slot, [copy(`VAR${slot}>A`)]))),
+		...(offset === 0 ? [] : applyLiteral[offset > 0 ? '+' : '-']![1]!),
+	]));
+	const readPlace = [-1, 0, 1].map((offset, place) => sequence(`read place ${offset}`, [loadArray, machine.proc(`read item ${offset}`, [
+		...readAt.map((read, array): ProcRule => {
+			return { when: arrayIs(array), call: [loadPlace[place]!, read] };
+		}),
+		{ call: [raise('index')] },
+	])]));
+	const itemsThroughA = machine.proc('items through A', [0, -1].flatMap((from): ProcRule[] => {
+		// loading the index of the item itself leaves B alone, so that one goes last
+		const other = from === 0 ? 2 : 0;
+		const [first, second] = [from + 1, from + 2];
+		const openPlace = (place: number): Lookup[] => [loadArray, openWrite, loadPlace[place]!, keepArgument];
+		return [
+			...COMPARISONS.slice(0, 4).flatMap(op => forItems(instruction => instruction.from === from && instruction.op === op, [
+				readPlace[other]!,
+				machine.proc('keep item', [...raiseErrors, { call: [allocate('B'), copy('A>B')] }]),
+				readPlace[1]!,
+				operations[from === 0 ? op : mirrored[op]!]!,
+				decideTest,
+			])),
+			...forItems(instruction => instruction.from === from && instruction.op === undefined, [
+				...openPlace(first),
+				...openPlace(second),
+				readPlace[second]!,
+				allocate('TEMP0'),
+				copy('A>TEMP0'),
+				readPlace[first]!,
+				writeItem,
+				popFrame,
+				copy('TEMP0>A'),
+				writeItem,
+				popFrame,
+				nextStatement,
+			]),
+		];
+	}));
+	const swapRules = unequalPairs.map(([first, second]): Rule => {
+		return { input: [columnStart, digit[first]!, digit[second]!], actions: [[1, machine.setter(second)], [2, machine.setter(first)]] };
+	});
+	const compareItems = memo((item: number) => {
+		const names = [items[item + 1]!, items[item]!];
+		const step = stepOver(`compare items ${item}`, names, compareForward);
+		const [laterType, earlierType] = names.map(name => machine.valueGlyphs(type(name), INT)) as [GlyphSet, GlyphSet];
+		const start = seeing(['S.0']);
+		return raw(`compare items ${item}`, [machine.head, ...names.flatMap(name => seeing([type(name)])), ...start], [
+			{ input: [head, laterType, earlierType, start], actions: [[3, visitColumns(`compare items ${item}`, step, false)], [0, decideOrder]] },
+			{ input: [head], actions: [[0, itemsThroughA]] },
+		]);
+	});
+	const swapItems = memo((item: number) => {
+		const step = stepOver(`swap items ${item}`, [items[item + 1]!, items[item]!], swapRules);
+		return sequence(`swap ${item}`, [startAt(`swap items ${item}`, 'type', visitColumns(`swap items ${item}`, step, false)), nextStatement]);
+	});
+	const QUICK_ARRAYS = 2;
+	// items of two blocks can be in any order, because a block can go from one array to another
+	const isQuickItem = (item: number): boolean => item >= 0 && item < (QUICK_ARRAYS * BLOCK_ITEMS) && (item + 1) % BLOCK_ITEMS > 0;
+	const findItems = slots.map(slot => range(QUICK_ARRAYS).map((array): Lookup[] => {
+		const index = `VAR${slot}`;
+		if (itemsWhere(instruction => instruction.index === slot).length === 0) {
+			return [];
+		}
+		return [raw(`find items ${slot} in ${array}`, [...viewOf(index, ['0'], false), ...seeingValues(cellsOf(index, DIGIT_COLUMNS.slice(1)), range(10).slice(1)), ...columnEnd, ...seeing([lengths[array]!])], [
+			...[0, -1].flatMap(from => range(10).flatMap((value): Rule[] => {
+				const place = value - 1 + from;
+				const item = (array * BLOCK_ITEMS) + place;
+				if (place < 0 || !isQuickItem(item)) {
+					return [];
+				}
+				const rule = (isSwap: boolean, lookup: Lookup): Rule => {
+					const names = machine.valueGlyphs('TOKEN', itemsWhere(instruction => instruction.from === from && (instruction.op === undefined) === isSwap));
+					return {
+						input: [head, names, machine.valueGlyphs(`${index}.0`, String(value)), columnEnd, machine.valueGlyphs(lengths[array]!, lengthFrom(place + 2).filter(length => Number(length) <= sizeOf(array)))],
+						actions: [[0, lookup]],
+					};
+				};
+				return [rule(false, compareItems(item)), rule(true, swapItems(item))];
+			})),
+			{ input: [head], actions: [[0, itemsThroughA]] },
+		])];
+	}));
+	const itemRules = slots.flatMap(array => slots.flatMap(index => forItems(
+		instruction => instruction.array === array && instruction.index === index,
+		[machine.proc(`items of ${array} at ${index}`, [
+			...range(QUICK_ARRAYS).map((number): ProcRule => {
+				return {
+					when: { [type(`VAR${array}`)]: typed('str'), ...twoDigits(STRINGS + number, `VAR${array}`), [type(`VAR${index}`)]: INT },
+					call: findItems[index]![number]!,
+				};
+			}),
+			{ call: [itemsThroughA] },
+		])],
+	)));
+
+	const setConstant = slots.map(slot => raw(`set constant ${slot}`, viewOf(`VAR${slot}`, ['type', '0', '1'], true), constantRules));
+	const quickRules: ProcRule[] = [
+		...slots.flatMap((slot): ProcRule[] => {
+			const register = `VAR${slot}`;
+			const startsHere = ({ first }: Instruction): boolean => first === `id${slot}`;
+			return [
+				...forInstructions(
+					instruction => startsHere(instruction) && isLiteralTest(instruction),
+					[raw(`compare tens of ${slot}`, [...viewOf(register, ['1'], true), ...seeingValues([type(register)], oddTypes)], tensRules)],
+				),
+				...['100', '1000', '10000'].flatMap((value, index) => forInstructions(
+					instruction => startsHere(instruction) && isTest(instruction) && instruction.steps[0]?.[1] === `int${value}`,
+					[compareRound(slot, index + 2)],
+				)),
+				...forInstructions(
+					instruction => startsHere(instruction) && isRemainderTest(instruction),
+					[startRemainder(slot)],
+				),
+				...forInstructions(
+					instruction => startsHere(instruction) && (isBump(instruction, '+') || isBump(instruction, '-')),
+					[raw(`bump ${slot}`, [...viewOf(register, ['0', '1']), ...seeingValues([type(register)], oddTypes)], bumpRules)],
+				),
+				...forInstructions(
+					instruction => instruction.target === slot && isConstant(instruction) && isPlain(instruction),
+					[setConstant[slot]!],
+				),
+			];
+		}),
+		...scaleRules,
+		...pairRules,
+		...divisionRules,
+		...itemRules,
+		...depths.flatMap(depth => slots.flatMap(slot => forInstructions(
+			({ loop, target }) => loop === depth && target === slot,
+			[...(depth < MAIN_DEPTH ? [] : [checkReentry[depth - MAIN_DEPTH]!]), allocate(`LIMIT${depth}`), setConstant[slot]!],
+			{ ...operand, THEN: `count${depth}`, TARGET0: String(slot) },
+		))),
+	];
+	const quickNames = new Set(quickRules.flatMap(({ when }) => when!.TOKEN!));
+	machine.define(runInstruction, [
+		{ when: { TOKEN: instructionNames.filter(name => !quickNames.has(name)) }, call: [throughA] },
+		...quickRules,
+	]);
+
 	const spread = (count: number): Lookup => {
 		const isThree = count === 3;
 		// a value after the first one is in one of these
@@ -2938,9 +3797,13 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'spread 2': spread(2),
 		'spread 3': spread(3),
 	};
-	const tick = machine.proc('tick', Object.entries(handlers).map(([mode, handler]) => {
-		return { when: { MODE: mode }, call: [handler] };
-	}));
+	const tick = machine.proc('tick', [
+		// most of what loops do, so it skips a step
+		{ when: { MODE: 'statement', TOKEN: instructionNames }, call: [runInstruction] },
+		...Object.entries(handlers).map(([mode, handler]): ProcRule => {
+			return { when: { MODE: mode }, call: [handler] };
+		}),
+	]);
 	const running = Object.keys(handlers);
 	const run = memo((ticks: number): Lookup => {
 		const calls = ticks > 16 ? range(ticks / 16).map(() => run(16)) : range(ticks).map(() => tick);
@@ -2957,10 +3820,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			return { find: tokensOf(names), call: [raise(error)] };
 		}), [token('eof')]);
 	// names get their variables in order, so the first one that is missing is the end of them
+	const instructionsWith = (slot: number): string[] => [
+		...instructionsWhere(({ first, steps, target }) => target === slot || [first, ...steps.map(([, operand]) => operand)].includes(`id${slot}`)),
+		...itemsWhere(({ array, index }) => array === slot || index === slot),
+	];
 	const declareFrom = memoList((slot: number): Lookup[] => (slot === VARIABLES
 		? []
 		: [machine.proc(`declare ${slot}`, [
-			{ find: tokensOf([...endingWith(`id${slot}`), `set${slot}`]), call: [allocate(`VAR${slot}`), ...declareFrom(slot + 1)] },
+			{ find: tokensOf([...endingWith(`id${slot}`), `set${slot}`, ...instructionsWith(slot)]), call: [allocate(`VAR${slot}`), ...declareFrom(slot + 1)] },
 			// the name of a function does not need memory
 			{ find: tokensOf([CALLS[slot]!, defines[slot]!]), call: declareFrom(slot + 1) },
 		], [eof])]));
@@ -3414,7 +4281,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ input: [before, variable, [token(',')], variable, ...after], actions: [[5, remove], [4, remove], [3, joinItemVariable], [2, remove], [1, joinVariable], [0, remove]] },
 		];
 	});
-	const joinTokens = amongText('join tokens', [
+	const joinStatements = amongText('join statements', [
 		joinNames('local set', ['local'], ['='], slot => `set${slot}`),
 		joinNames('set', [], ['='], slot => `set${slot}`),
 		joinNames('insert', ['table.insert('], [','], slot => `insert id${slot}`),
@@ -3422,17 +4289,179 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinInto('print string', [[token('print')], tokensOf(strings)], 1, strings.map(name => [name, `print ${name}`])),
 		joinInto('print', [[token('print(')], tokensOf([...identifiers, ...strings]), [token(')')]], 1, [...identifiers, ...strings].map(name => [name, `print ${name}`])),
 		joinInto('write', [[token('io.write(')], tokensOf(strings), [token(')')]], 1, strings.map(name => [name, `write ${name}`])),
-		...depths.flatMap(depth => [
-			joinNames(`for${depth}`, [`for${depth}`], ['='], slot => `for${depth} id${slot}`),
-			...['if', 'elseif', 'while', 'until'].map(word => joinNames(`${word}${depth}`, [`${word}${depth}`], [], slot => `${word}${depth} id${slot}`)),
-		]),
+		...depths.map(depth => joinNames(`for${depth}`, [`for${depth}`], ['='], slot => `for${depth} id${slot}`)),
 		...JOINED.map(op => joinInto(direct(op), [[token(direct(op))], tokensOf(values)], 1, values.map(name => [name, `${direct(op)} ${name}`]))),
 	]);
+	// Now that every operator has its operand, whole statements can become one instruction. It has to be all of the statement.
+	const fused = (name: string, isPart: (instruction: Instruction) => boolean): Lookup => {
+		return { name, filter: everyToken, join: instructions.filter(instruction => isPart(instruction)).map((instruction): [number[], number] => [tokensOf(instruction.parts), token(instruction.name)]) };
+	};
+	const fuseItems = (from: number, isSwap: boolean): Lookup => {
+		const joined = itemInstructions.filter(instruction => instruction.from === from && (instruction.op === undefined) === isSwap);
+		return { name: `fuse ${isSwap ? 'swap' : 'test'} of items ${from}`, filter: everyToken, join: joined.map(({ name, parts }) => [tokensOf(parts), token(name)]) };
+	};
+	const isContinued = /^(?:[\d(),=[{}\]#+*%<>~-]|\/\/|\.\.|and|or|not|digit|do\d|then|:byte|in$|ipairs|split|fordo|whiledo|branch|exit)/;
+	const statementEnds = [tokensOf(tokenNames.filter(name => !isContinued.test(name) || name === 'break'))];
+	const joinedSteps = tokensOf(JOINED.flatMap(op => startingWith(direct(op)).filter(name => name !== direct(op))));
+	const anySteps = (count: number): GlyphSet[] => range(count).map(() => joinedSteps);
+	const constants = tokensOf([...ints, 'true', 'false', 'nil']);
+	const sets = numbered('set', VARIABLES);
+	const [comma, split] = [token(','), token('split')];
+	// `local a, b = 0, 1` is the same as two statements, and then no value has to wait for the others
+	const splitValues = amongText('split values', [
+		// the last two of three names
+		{ back: [[comma]], input: [tokensOf(identifiers), [comma]], actions: [] },
+		...sets.map((name): Rule => {
+			return {
+				input: [tokensOf(identifiers), [comma], [token(name)], constants, [comma], constants],
+				ahead: statementEnds,
+				actions: [[4, replace(`comma to ${name}`, [[comma, [token(name)]]])], [1, replace('comma to split', [[comma, [split]]])]],
+			};
+		}),
+	]);
+	const splitNames = amongText('split names', slots.flatMap((slot): Rule[] => {
+		const setFirst = replace(`to set${slot}`, sets.map(name => [token(name), [token(`set${slot}`)]]));
+		const names: GlyphSet[] = [[token(`id${slot}`)], [split], tokensOf(sets)];
+		return [
+			{ input: [[token('local')], ...names], actions: [[3, setFirst], [2, remove], [1, remove], [0, remove]] },
+			{ input: names, actions: [[2, setFirst], [1, remove], [0, remove]] },
+		];
+	}));
+	const openers = tokensOf([...['if', 'elseif'].flatMap(word => numbered(word, BLOCK_DEPTH)), ...numbered('while', MAIN_DEPTH)]);
+	const closers = tokensOf(['then', ...numbered('whiledo', MAIN_DEPTH)]);
+	const fuseStatements = amongText('fuse statements', [
+		{
+			input: [tokensOf(identifiers), [comma], tokensOf(sets), tokensOf(identifiers), [comma], tokensOf(identifiers), joinedSteps],
+			ahead: statementEnds,
+			actions: [[0, fused('fuse move', ({ moved }) => moved !== undefined)]],
+		},
+		...[0, -1].flatMap((from): Rule[] => {
+			const read = [tokensOf(directTokens), tokensOf(identifiers)];
+			const open = [tokensOf(indexTokens), tokensOf(identifiers)];
+			const other = [...open, [token(from === 0 ? '+! int1' : '-! int1')]];
+			const [close, closeBefore] = [[token(']')], [token(']=')]];
+			const [first, second] = from === 0 ? [read, [...other, close]] : [[...other, close], read];
+			return [
+				{ input: [...first, tokensOf(COMPARISONS), ...second], ahead: [closers], actions: [[0, fuseItems(from, false)]] },
+				// with something before them, these are not the first two targets
+				{ back: [[comma]], input: [first[0]!], actions: [] },
+				{ input: [...first, [comma], ...(from === 0 ? other : open), closeBefore, ...second, [comma], ...first], ahead: statementEnds, actions: [[0, fuseItems(from, true)]] },
+			];
+		}),
+		// the last of several variables, where the value is not for that one
+		{ back: [[comma]], input: [tokensOf(sets)], actions: [] },
+		...range(4).slice(1).map((zeros): Rule => {
+			return {
+				input: [openers, tokensOf(identifiers), joinedSteps, ...range(zeros).map(() => [token('digit0')]), closers],
+				actions: [[1, fused(`fuse test with ${zeros} zeros`, ({ parts }) => parts.length === 2 + zeros && parts.at(-1) === 'digit0')]],
+			};
+		}),
+		...range(3).toReversed().flatMap((count): Rule[] => [
+			{ input: [openers, tokensOf(identifiers), ...anySteps(count), closers], actions: [[1, fused(`fuse test of ${count}`, instruction => isTest(instruction) && instruction.parts.length === count + 1 && instruction.parts.at(-1) !== 'digit0')]] },
+			{ input: [tokensOf(sets), tokensOf([...atoms]), ...anySteps(count)], ahead: statementEnds, actions: [[0, fused(`fuse assignment of ${count}`, instruction => !isTest(instruction) && isPlain(instruction) && instruction.steps.length === count)]] },
+		]),
+	]);
+	const testNames = tokensOf([...instructionsWhere(isTest), ...itemsWhere(({ op }) => op !== undefined)]);
+	const fuseBlocks = amongText('fuse blocks', depths.flatMap((depth): Rule[] => {
+		const toBranch = replace(`to branch ${depth}`, [[token('then'), [token(branches[depth]!)]]]);
+		const swap = (from: string, to: string): Lookup => replace(`${from} to ${to}`, [[token(from), [token(to)]]]);
+		return [
+			{ input: [[token(`if${depth}`)], testNames, [token('then')]], actions: [[2, toBranch], [0, remove]] },
+			{ input: [[token(`elseif${depth}`)], testNames, [token('then')]], actions: [[2, toBranch], [0, swap(`elseif${depth}`, alternatives[depth]!)]] },
+			{ input: [[token(`while${depth}`)], testNames, [token(`whiledo${depth}`)]], actions: [[2, swap(`whiledo${depth}`, exits[depth]!)], [0, swap(`while${depth}`, entrances[depth]!)]] },
+		];
+	}));
+	// Without a step, and with a limit that is simple enough to know that, a loop can count down how often it still has to run.
+	const limits = tokensOf([...values, ...lengthTokens]);
+	const fuseLoops = amongText('fuse loops', depths.flatMap(depth => range(2).map((count): Rule => {
+		return {
+			input: [tokensOf(startingWith(`for${depth}`)), tokensOf(ints), [comma], limits, ...anySteps(count), [token(`fordo${depth}`)]],
+			actions: [[0, fused(`fuse loop ${depth}`, ({ loop }) => loop === depth)]],
+		};
+	})));
+	const markCountEnds = depths.map((depth) => {
+		const starts = tokensOf([...startingWith(`for${depth}`), ...startingWith(`each${depth}`), ...instructionsWhere(({ loop }) => loop === depth)]);
+		return context(`mark ends of loops ${depth}`, slots.map((slot): Rule => {
+			return {
+				input: [tokensOf(instructionsWhere(({ loop, target }) => loop === depth && target === slot)), [token(`endfor${depth}`)]],
+				actions: [[1, replace(`to end of ${depth} ${slot}`, [[token(`endfor${depth}`), [token(countEnds[depth]![slot]!)]]])]],
+			};
+		}).filter(({ input }) => input[0]!.length > 0), [...starts, token(`endfor${depth}`)]);
+	});
+	// A function whose only call is the last thing it does, like `return n * f(n - 1)`, can start again instead. That needs no
+	// place in the stack, because all that is left to do afterwards is to multiply.
+	const parameterMarks = range(REPEATABLE).map(slot => machine.mark(`parameter ${slot}`));
+	const onlyCalls = range(REPEATABLE).map(slot => machine.mark(`only call for ${slot}`));
+	const calls = tokensOf(CALLS);
+	const functionStarts = tokensOf(defines);
+	const functionEnds = [token('endfunction')];
+	const closing = [token(')')];
+	const everyLoopStart = tokensOf([
+		...depths.flatMap(depth => [`repeat${depth}`, entrances[depth]!, ...['while', 'for', 'each'].flatMap(word => startingWith(`${word}${depth}`))]),
+		...instructionsWhere(({ loop }) => loop !== undefined),
+	]);
+	const markParameters = amongText('mark parameters', parameterMarks.map((mark, slot): Rule => {
+		return { input: [functionStarts, [token(`id${slot}`)], closing], actions: [[2, replace(`mark parameter ${slot}`, [[token(')'), [mark]]])]] };
+	}));
+	const markOnlyCalls = context('mark only calls', range(REPEATABLE).flatMap(name => parameterMarks.map((mark, slot): Rule => {
+		return {
+			input: [[token(defines[name]!)], [mark], [token(CALLS[name]!)]],
+			ahead: [functionEnds],
+			actions: [[2, replace(`mark only call for ${slot}`, calls.map(glyph => [glyph, [onlyCalls[slot]!, glyph]]))]],
+		};
+	})), [...functionStarts, ...parameterMarks, ...calls, ...functionEnds, ...everyLoopStart]);
+	const repeatCalls = context('repeat calls', range(REPEATABLE).flatMap((slot) => {
+		const changes = instructions.filter(instruction => isInPlace(instruction, slot));
+		const lastPart = ({ parts }: Instruction): number => token(parts.at(-1)!);
+		const changeParameter = replace(`change parameter ${slot}`, changes.map(instruction => [lastPart(instruction), [token(instruction.name)]]));
+		const parameter = [token(`id${slot}`)];
+		const start = [token('return')];
+		const removeAll = (from: number, count: number): Rule['actions'] => range(count).toReversed().map(index => [from + index, remove]);
+		return range(REPEATABLE).flatMap((name): Rule[] => {
+			const call = [[onlyCalls[slot]!], [token(CALLS[name]!)], parameter, changes.map(instruction => lastPart(instruction)), closing];
+			const toAgain = replace(`to again ${name}`, [[token(')'), [token(agains[name]!)]]]);
+			return [
+				...FOLDS.flatMap((op): Rule[] => {
+					const fold = [token(`fold ${op} id${slot}`)];
+					const toFold = replace(`to fold ${op} ${slot}`, [[token(`id${slot}`), fold], [token('return'), fold]]);
+					return [
+						{ input: [start, parameter, [token(op)], ...call], ahead: statementEnds, actions: [[7, toAgain], [6, changeParameter], ...removeAll(2, 4), [1, toFold], [0, remove]] },
+						{ input: [start, ...call, [token(`${direct(op)} id${slot}`)]], ahead: statementEnds, actions: [[6, remove], [5, toAgain], [4, changeParameter], ...removeAll(1, 3), [0, toFold]] },
+					];
+				}),
+				{ input: [start, ...call], ahead: statementEnds, actions: [[5, toAgain], [4, changeParameter], ...removeAll(0, 4)] },
+			];
+		});
+	}), [...everyToken, ...parameterMarks, ...onlyCalls]);
+	const markBodies = context('mark bodies', range(REPEATABLE).map((name): Rule => {
+		return {
+			input: [[token(defines[name]!)], parameterMarks, [token(agains[name]!)]],
+			actions: [[1, replace(`to body ${name}`, parameterMarks.map(glyph => [glyph, [token(bodies[name]!)]]))]],
+		};
+	}), [...functionStarts, ...parameterMarks, ...tokensOf(agains), ...functionEnds]);
+	const forgetMarks = replace('forget parameters and calls', [
+		...parameterMarks.map((glyph): [number, number[]] => [glyph, closing]),
+		...onlyCalls.map((glyph): [number, number[]] => [glyph, []]),
+	]);
+	const repeatFunctions = [markParameters, markOnlyCalls, repeatCalls, markBodies, forgetMarks];
+	const notDigits = tokensOf(tokenNames.filter(name => !/^digit\d$/.test(name)));
+	const joinPowers = amongText('join powers', MOVING.flatMap((op, row) => range(MAX_ZEROS).toReversed().map((index): Rule => {
+		const first = token(`${direct(op)} int10`);
+		const toPower = replace(`to ${op} e${index + 1}`, [[first, [token(powers[row]![index]!)]]]);
+		return {
+			input: [[first], ...range(index).map(() => [token('digit0')])],
+			ahead: [notDigits],
+			actions: [...range(index).toReversed().map((at): [number, Lookup] => [at + 1, remove]), [0, toPower]],
+		};
+	})));
+	const fuse = [splitValues, splitNames, fuseStatements, fuseBlocks, fuseLoops, ...markCountEnds, ...repeatFunctions, joinPowers];
+	const joinConditions = amongText('join conditions', depths.flatMap(depth => ['if', 'elseif', 'while', 'until']
+		.map(word => joinNames(`${word}${depth}`, [`${word}${depth}`], [], slot => `${word}${depth} id${slot}`))));
 	// the PC is one token ahead, so an empty block would let it run past the end that a skip has to find
-	const blockStarts = tokensOf(['then', 'break', ...['else', ...LOOP_DOS].flatMap(word => numbered(word, BLOCK_DEPTH))]);
-	const blockEnds = tokensOf(tokenNames.filter(name => /^(?:end|endwhile|endfor|else|elseif|until)\d/.test(name)));
-	const everyLoopEnd = tokensOf(LOOP_ENDS.flatMap(word => numbered(word, BLOCK_DEPTH)));
-	const whiles = tokensOf(tokenNames.filter(name => /^while\d/.test(name)));
+	const blockStarts = tokensOf(['then', 'break', ...branches, ...exits, ...['else', ...LOOP_DOS].flatMap(word => numbered(word, BLOCK_DEPTH))]);
+	const blockEnds = tokensOf(tokenNames.filter(name => /^(?:end|endwhile|endfor|endcount|else|elseif|elif|until)\d/.test(name)));
+	const everyLoopEnd = tokensOf([...LOOP_ENDS.flatMap(word => numbered(word, BLOCK_DEPTH)), ...countEnds.flat()]);
+	const whiles = tokensOf(tokenNames.filter(name => /^(?:while|enter)\d/.test(name)));
 	const padBlocks = amongText('pad empty blocks', [
 		// it would also switch on the next loop while this one is still running
 		{ input: [everyLoopEnd], ahead: [whiles], actions: [[0, replace('pad loop', everyLoopEnd.map(glyph => [glyph, [glyph, token(';')]]))]] },
@@ -3482,9 +4511,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			return {
 				input: [[gathering], [token(name)]],
 				actions: [
-					[1, remove],
 					[0, placeRow[Math.floor(index / rowSize)]!],
 					[0, placeColumn[index % rowSize]!],
+					[2, remove],
 					...(name === 'eof' ? [[1, remove]] satisfies Rule['actions'] : []),
 				],
 			};
@@ -3509,6 +4538,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const finishTokens = replace('points and spares', [
 		...depths.flatMap((depth): [number, number[]][] => [
 			...tokensOf(startingWith(`while${depth}`)).map((glyph): [number, number[]] => [glyph, [pointsOff[depth]!, glyph]]),
+			[token(entrances[depth]!), [pointsOff[depth]!]],
 			...tokensOf([`fordo${depth}`, `repeat${depth}`]).map((glyph): [number, number[]] => [glyph, [glyph, pointsOff[depth]!]]),
 		]),
 		// the PC gets one token ahead, and must not get to a loop after the function that way
@@ -3648,7 +4678,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinCalls,
 		joinIndexes,
 		markDirect,
-		joinTokens,
+		joinStatements,
+		...fuse,
+		joinConditions,
 		joinItems,
 		padBlocks,
 		padUntil,
@@ -3661,7 +4693,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		declareB,
 		declareFunctions,
 		declareArrays,
-		machine.proc('first token', [{ at: { PC: move }, call: [next] }]),
+		machine.proc('first token', [{ at: { REGION: move }, call: [next] }]),
 		// each pass needs a lookup of its own, because a lookup only runs once however often it is listed
 		...RUN_PASSES.flatMap(([passes, ticks]) => range(passes).flatMap(() => [{ ...commit }, { ...run(ticks) }])),
 		machine.proc('stop', [{ when: { MODE: running }, call: [raise('steps')] }]),

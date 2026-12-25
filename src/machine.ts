@@ -7,6 +7,8 @@
  *
  * HarfBuzz charges for every glyph a lookup looks past, so cells that are close together are cheap to use together.
  */
+import { MAX_SLOW_RULES } from './otl.ts';
+
 import type { GlyphSet, Lookup, Rule } from './otl.ts';
 
 export interface Cell {
@@ -38,8 +40,6 @@ export const FOUND = 'found';
 const MAX_DIRECT_VALUES = 64;
 /** How many procedures can be combined into one lookup. The lookups that set cells also set these, so more would need new ones. */
 const OPCODES = MAX_DIRECT_VALUES;
-/** With more rules than this, HarfBuzz looks for two glyphs before trying any of them, even if every rule needs only one. */
-const MAX_SLOW_RULES = 4;
 
 interface Grid {
 	/** How many rows there are, and how many values are in each. */
@@ -267,10 +267,8 @@ export class Machine {
 		const visible = [...names].map(key => this.cell(key)).toSorted((first, second) => first.order - second.order);
 		const found = rules.flatMap(rule => rule.find ?? []);
 		const last = visible.at(-1);
-		let ends: GlyphSet = [];
-		if (found.length > 0) {
-			ends = stops;
-		} else if (last && (!this.isAlwaysThere(last.name) || (visible.length === 1 && rules.length > MAX_SLOW_RULES))) {
+		let ends = stops;
+		if (stops.length === 0 && found.length === 0 && last && (!this.isAlwaysThere(last.name) || (visible.length === 1 && rules.length > MAX_SLOW_RULES))) {
 			ends = this.stopAfter(last);
 		}
 		lookup.filter = [this.head, ...visible.flatMap(cell => cell.glyphs), ...found, ...ends];
