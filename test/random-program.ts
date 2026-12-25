@@ -456,3 +456,127 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		`print(${names.join(', ')})`,
 	].join(' ');
 }
+
+/** Writes random programs that mostly use what the font's fast tier runs, although some do things that make it give up. */
+export function simpleProgram(seed: number): string {
+	const random = seeded(seed);
+	const below = (count: number): number => Math.floor(random() * count);
+	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
+	const chance = (odds: number): boolean => random() < odds;
+	const repeat = <T>(count: number, make: () => T): T[] => Array.from({ length: count }, make);
+	const hasFunction = chance(0.3);
+	const hasArray = !hasFunction && chance(0.4);
+	const names = ['a', 'b'];
+	const loopNames: string[] = [];
+	const literal = (): string => String(below(pick([3, 10, 21, 100, 1000, 100000])));
+	const name = (): string => pick([...names, ...loopNames]);
+	const comparison = (): string => pick(['<', '>', '<=', '>=', '==', '~=']);
+
+	const step = (): string => pick([
+		() => `${pick(['+', '-'])} ${below(100)}`,
+		() => `${pick(['+', '-', '*'])} ${name()}`,
+		() => `* ${below(21)}`,
+		() => `// ${below(11)}`,
+		() => `% ${below(21)}`,
+		() => `${pick(['//', '%'])} ${name()}`,
+	])();
+
+	const value = (): string => pick([
+		literal,
+		name,
+		() => `${name()} ${step()}`,
+		() => `${name()} ${step()}`,
+		() => `${below(12)} * ${name()} ${pick(['+', '-'])} ${below(12)}`,
+	])();
+
+	const test = (): string => pick([
+		() => `${name()} ${comparison()} ${pick([below(12), below(100), 100, 1000])}`,
+		() => `${name()} ${comparison()} ${name()}`,
+		() => `${name()} % ${1 + below(20)} ${pick(['==', '~='])} ${below(4)}`,
+		() => `${name()} % ${name()} == 0`,
+		name,
+	])();
+
+	function block(depth: number): string {
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- statements and blocks contain each other
+		return repeat(1 + below(3), () => statement(depth)).join(' ');
+	}
+
+	function ifStatement(depth: number): string {
+		const parts = [`if ${test()} then ${block(depth - 1)}`];
+		if (chance(0.4)) {
+			parts.push(`elseif ${test()} then ${block(depth - 1)}`);
+		}
+		if (chance(0.5)) {
+			parts.push(`else ${block(depth - 1)}`);
+		}
+		return [...parts, 'end'].join(' ');
+	}
+
+	function loop(depth: number): string {
+		const counter = LOOP_NAMES[loopNames.length]!;
+		const limit = pick([String(below(9)), String(below(9)), `${name()} % 7`, name()]);
+		const isWhile = chance(0.3);
+		loopNames.push(counter);
+		const leave = chance(0.3) ? ` if ${test()} then ${chance(0.5) ? `${pick(names)} = ${literal()} ` : ''}break end` : '';
+		const body = `${block(depth - 1)}${leave}`;
+		loopNames.pop();
+		if (isWhile) {
+			return `${counter} = ${below(5)} while ${counter} < ${5 + below(5)} do ${counter} = ${counter} + 1 ${body} end`;
+		}
+		return `for ${counter} = ${below(3)}, ${limit} do ${body} end`;
+	}
+
+	const arrayStatement = (): string => pick([
+		'for x = 1, #t do print(t[x]) end',
+		'for x = 1, #t do for y = 1, #t - x do if t[y] > t[y+1] then t[y], t[y+1] = t[y+1], t[y] end end end',
+		`a = ${1 + below(6)} print(t[a], #t)`,
+		`for x = 2, #t do if t[x-1] ${pick(['<', '>', '<=', '>='])} t[x] then t[x-1], t[x] = t[x], t[x-1] end end`,
+		'b = 0 for x = 1, #t do a = t[x] b = b + a end print(b)',
+	]);
+
+	const shortStatement = (): string => pick([
+		() => `${pick(names)} = ${value()}`,
+		() => `${pick(names)} = ${value()}`,
+		() => {
+			const changed = pick(names);
+			return `${changed} = ${changed} ${pick(['+', '-'])} ${below(12)}`;
+		},
+		() => 'a, b = b, a + b',
+		() => `${pick(names)} = ${pick(['true', 'false', 'nil', '"x"'])}`,
+		() => `print(${repeat(1 + below(3), value).join(', ')})`,
+		() => `print(${name()})`,
+		() => `print("${pick(WORDS)}")`,
+	])();
+
+	function statement(depth: number): string {
+		const roll = random();
+		if (depth > 0 && roll < 0.2) {
+			return ifStatement(depth);
+		}
+		if (depth > 0 && roll < 0.4) {
+			return loop(depth);
+		}
+		if (hasArray && roll < 0.55) {
+			return arrayStatement();
+		}
+		if (hasFunction && roll < 0.55) {
+			return pick([`print(f(${value()}))`, `a = f(${below(9)})`, `f(${name()})`]);
+		}
+		return shortStatement();
+	}
+
+	const returned = (): string => pick(['n', `n * ${below(9)}`, `n + ${below(99)}`]);
+	const definition = pick([
+		`local function f(n) return ${returned()} end`,
+		`local function f(n) if n < ${below(5)} then return ${below(9)} end return n ${pick(['*', '+'])} f(n - 1) end`,
+		`local function f(n) if n % ${1 + below(5)} == 0 then print(n) return 0 end return ${returned()} end`,
+	]);
+	return [
+		...(hasFunction ? [definition] : []),
+		...(hasArray ? [`local t = {${repeat(1 + below(6), literal).join(', ')}}`] : []),
+		`local a, b = ${literal()}, ${literal()}`,
+		...repeat(1 + below(4), () => statement(2)),
+		'print(a, b)',
+	].join(' ');
+}

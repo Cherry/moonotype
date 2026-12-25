@@ -66,7 +66,7 @@ const SHAPE_COLORS: Record<string, number> = { '·': 1, '■': 5, '◆': 5, '●
 const SHADES = '▓▒░';
 
 /** Keeping lookups up to this rarity separate covers most calls. Raising it makes programs faster, but leaves less room for new lookups. */
-const COMMON_RARITY = 3;
+const COMMON_RARITY = 0;
 
 export interface MoonotypeFont {
 	bytes: Uint8Array;

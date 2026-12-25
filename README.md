@@ -25,7 +25,7 @@ It can also run a maze in three dimensions:
 
 That is one line of Lua that casts 20 rays, and you walk by typing `w`, `a`, `s` and `d` into a string at the start of it. There is also a game of snake, a calculator for Rust, and an interpreter for another language, which makes it a font that runs a program that runs a program.
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (499 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (628 KiB).
 
 ## Using it
 
@@ -93,15 +93,15 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 
 | Program | Line length | Needs, HarfBuzz 15.0 | Needs, Chromium main |
 | --- | --- | --- | --- |
-| squares of 1 to 5 | 30 | 30 or less | 7 |
-| FizzBuzz to 15 | 135 | 135 or less | 21 |
-| Fibonacci below 1,000 | 62 | 62 or less | 14 |
-| primes up to 20 | 105 | 105 or less | 53 |
-| factorial of 10, recursive | 81 | 81 or less | 19 |
-| sorting 5 numbers | 147 | 147 or less | 32 |
-| Collatz steps from 27 (111 of them) | 86 | 86 or less | 63 |
+| squares of 1 to 5 | 30 | 30 or less | 3 |
+| FizzBuzz to 15 | 135 | 135 or less | 15 |
+| Fibonacci below 1,000 | 62 | 62 or less | 6 |
+| primes up to 20 | 105 | 105 or less | 20 |
+| factorial of 10, recursive | 81 | 81 or less | 8 |
+| sorting 5 numbers | 147 | 147 or less | 17 |
+| Collatz steps from 27 (111 of them) | 86 | 86 or less | 19 |
 
-None of these need extra spaces.
+None of these need extra spaces. All of them run in the fast tier, which is described below. Without it they would need between 1.4 and 3.3 times as much.
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
 
@@ -111,19 +111,19 @@ When fuel runs out, the drawn program occasionally loses a word, because HarfBuz
 
 ## Compared with Ferristype
 
-[Ferristype](https://github.com/WalshyDev/ferristype) is a font that runs Rust, made because this one exists. It is very good, so this one had to get faster. These are the seven programs from its README, in Lua here and in Rust there:
+[Ferristype](https://github.com/WalshyDev/ferristype) is a font that runs Rust, made because this one exists. It is very good, so this one had to get faster, and then so did that one, and then so did this one. These are the seven programs from its README, in Lua here and in Rust there:
 
 | Program | Fuel, Moonotype | Fuel, Ferristype | Time, Moonotype | Time, Ferristype |
 | --- | --- | --- | --- | --- |
-| squares | **7** | 8 | **0.9 ms** | 1.4 ms |
-| FizzBuzz | **21** | 43 | **2.1 ms** | 4.2 ms |
-| Fibonacci | **14** | 28 | **1.5 ms** | 2.6 ms |
-| primes | **53** | 63 | **3.1 ms** | 3.8 ms |
-| factorial | **19** | 22 | **1.4 ms** | 1.8 ms |
-| sorting | **32** | 59 | **1.8 ms** | 3.5 ms |
-| Collatz | **63** | 93 | **3.8 ms** | 4.6 ms |
+| squares | 3 | 3 | **0.4 ms** | 0.6 ms |
+| FizzBuzz | **15** | 16 | **0.8 ms** | 1.4 ms |
+| Fibonacci | **6** | 9 | **0.6 ms** | 1.0 ms |
+| primes | **20** | 26 | **1.3 ms** | 1.9 ms |
+| factorial | **8** | 13 | **0.7 ms** | 1.1 ms |
+| sorting | **17** | 23 | **1.0 ms** | 1.8 ms |
+| Collatz | **19** | 46 | **1.7 ms** | 3.1 ms |
 
-Fuel is the length of line that the program needs with HarfBuzz from Chromium's main branch. Time is how long Edge takes to lay the line out, as the median of 41 runs on one computer in December 2026. Ferristype is the smaller download, at 283 KiB, and it has larger arrays.
+Fuel is the length of line that the program needs with HarfBuzz from Chromium's main branch. Time is how long Edge takes to lay the line out, as the median of 41 runs on one computer in December 2026. Before rounding up, squares needs 2.4 here and 2.7 there. Ferristype is the smaller download, at 398 KiB, and it has larger arrays. These are all programs for the fast tier, so they say nothing about how the two compare on others.
 
 Moonotype runs Rust too, as long as it is one `println!` with some arithmetic in it.
 
@@ -140,6 +140,14 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 7. The program counter is two invisible glyphs that sit among the tokens and move along them. The second one says which token is next, and the first one narrows that down.
 8. When the program ends, printed strings are filled in from the text, and one last lookup deletes the invisible glyphs and swaps the printed ones for visible ones. Newlines are glyphs with a cursive attachment that hangs the rest of the text one line lower.
 
+### The fast tier
+
+Most of the work above is moving between memory and the program counter. Programs that only use the common parts of Lua can do without, so the font tries that first, before there is any memory. The token that is next is replaced by a hot copy of itself, which has rules of its own. It looks ahead to the variables, changes them, and makes the token after it hot. An invisible glyph in front of the tokens does what has to go backwards: jumps and printing.
+
+This is for numbers from -99,999 to 3,699,999, up to 6 names, one array, functions with one parameter, `if`, `while`, `for` without a step, and printing. A program with anything else in it, like joined strings, `and`, `or`, parentheses, a minus sign in front of a value or a change to one item of an array, goes to the machine above. So does one that has an error or a number that gets too big half way. What it printed is taken back, and it starts again. The fast tier takes room and time that those programs would otherwise have, which makes them about 5 to 15% slower than in the version before it.
+
+### The machine
+
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division, except that 10, 100 and so on only move digits.
 
 A function that ends by calling itself does not need a deeper call. It starts again with a new argument, and keeps what is left to multiply or add in a register.
@@ -151,6 +159,7 @@ HarfBuzz also tries the rules of a lookup one by one, which takes time but no fu
 | File | What it does |
 | --- | --- |
 | `src/lua.ts` | the interpreter: lexer, arithmetic, statements, printing |
+| `src/fast.ts` | the fast tier |
 | `src/fuse.ts` | the statements that become one token |
 | `src/machine.ts` | cells and procedures, on top of lookups |
 | `src/otl.ts` | writes the GSUB, GPOS and GDEF tables |
@@ -171,12 +180,13 @@ node scripts/try.ts "print(1+2)"
 node scripts/profile.ts "print(1+2)"
 node scripts/fuel.ts
 node scripts/fuzz.ts 100
+node scripts/fuzz.ts 100 0 simple
 node scripts/screenshot.ts dist/index.html .cache/shots
 ```
 
 `npm run build` writes the font and the website in `site/` to `dist/`. `npm run dev` does that and serves it.
 
-`npm test` and `scripts/fuzz.ts` compare random programs with real Lua, from a built checkout of [workers-lua](https://github.com/Cherry/workers-lua) next to this one. Set `WORKERS_LUA` if it is somewhere else. Without one, `npm test` skips that part.
+`npm test` and `scripts/fuzz.ts` compare random programs with real Lua, from a built checkout of [workers-lua](https://github.com/Cherry/workers-lua) next to this one. Set `WORKERS_LUA` if it is somewhere else. Without one, `npm test` skips that part. `simple` makes programs that mostly fit in the fast tier.
 
 ## Releasing
 

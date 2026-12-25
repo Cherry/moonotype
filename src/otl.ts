@@ -16,10 +16,18 @@ export interface Rule {
 
 export type Substitution = Map<number, number[]>;
 
+/** Glyphs that all move by the same distance, as ranges of the first and the last one. */
+export interface Shift {
+	by: number;
+	ranges: [first: number, last: number][];
+}
+
 export interface Lookup {
 	name: string;
-	/** Glyph replacements. A lookup has these, `join`, `rules` or `backwards`. */
+	/** Glyph replacements. A lookup has these, `shifts`, `join`, `rules` or `backwards`. */
 	replace?: Substitution;
+	/** Replacements that only add to the number of the glyph, which take up next to no room however many there are. */
+	shifts?: Shift[];
 	/** Runs of neighbouring glyphs that turn into one. The longest run wins. */
 	join?: [run: number[], result: number][];
 	rules?: Rule[];
@@ -170,6 +178,16 @@ export function coverage(set: Iterable<number>): Uint8Array {
 	return bytes.done();
 }
 
+function coverageOfRanges(ranges: Shift['ranges']): Uint8Array {
+	const bytes = new Bytes().u16(2).u16(ranges.length);
+	let index = 0;
+	for (const [first, last] of ranges.toSorted(([one], [other]) => one - other)) {
+		bytes.u16(first).u16(last).u16(index);
+		index += last - first + 1;
+	}
+	return bytes.done();
+}
+
 export function classDef(classes: Map<number, number>): Uint8Array {
 	const ranges: [first: number, last: number, value: number][] = [];
 	for (const glyph of sorted(classes.keys())) {
@@ -237,6 +255,13 @@ function encodeReplacements(map: Substitution): Encoded {
 	return { type: isSingle ? 1 : 2, subtables: parts.map(part => replacementSubtable(part, map, isSingle)) };
 }
 
+function shiftSubtable({ by, ranges }: Shift): Uint8Array {
+	const table = new Table();
+	table.bytes.u16(1);
+	table.offset(coverageOfRanges(ranges)).bytes.i16(by);
+	return table.done();
+}
+
 function joinSubtable(join: NonNullable<Lookup['join']>): Uint8Array {
 	const byFirst = Map.groupBy(join, ([run]) => run[0]!);
 	const glyphs = sorted(byFirst.keys());
@@ -295,14 +320,17 @@ function contextSubtable(rule: Rule, indexOf: IndexOf): Uint8Array {
 	return table.done();
 }
 
-/** A rule of a class-based subtable: the classes it needs, one for each position after the first. */
+/** A rule of a class-based subtable: the classes it needs, one for each position before and after the first. */
 interface Entry {
+	back: number[];
 	ids: number[];
 	rule: Rule;
 }
 
+const isStartOf = (first: number[], second: number[]): boolean => first.length <= second.length && first.every((id, index) => id === second[index]);
+
 /** Whether the first one matches everywhere that the second one does. */
-const covers = (first: Entry, second: Entry): boolean => first.ids.length <= second.ids.length && first.ids.every((id, index) => id === second.ids[index]);
+const covers = (first: Entry, second: Entry): boolean => isStartOf(first.back, second.back) && isStartOf(first.ids, second.ids);
 
 /**
  * HarfBuzz tries the rules one by one, so the likeliest go first. But it skips a run of rules that need the same second
@@ -340,7 +368,7 @@ function likeliestFirst(entries: Entry[], oddsOf: (id: number) => number): Entry
  * rule becomes one entry per combination. Returns undefined when that expansion is too big to be worth it.
  */
 function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds): Uint8Array | undefined {
-	const sequenceOf = (rule: Rule): GlyphSet[] => [...rule.input, ...(rule.ahead ?? [])];
+	const sequenceOf = ({ back = [], input, ahead = [] }: Rule): GlyphSet[] => [...back, ...input, ...ahead];
 	const sets = [...new Set(rules.flatMap(rule => sequenceOf(rule)))];
 	const signatures = new Map<number, number[]>();
 	for (const [index, set] of sets.entries()) {
@@ -374,14 +402,16 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 		for (const set of sequenceOf(rule)) {
 			combinations = combinations.flatMap(prefix => classesOf.get(set)!.map(id => [...prefix, id]));
 		}
-		for (const [first, ...ids] of combinations) {
-			const entries = byFirst.get(first!) ?? [];
-			entries.push({ ids, rule });
-			byFirst.set(first!, entries);
+		const backLength = rule.back?.length ?? 0;
+		for (const combination of combinations) {
+			const first = combination[backLength]!;
+			const entries = byFirst.get(first) ?? [];
+			entries.push({ back: combination.slice(0, backLength), ids: combination.slice(backLength + 1), rule });
+			byFirst.set(first, entries);
 		}
 	}
 
-	const write = ({ ids, rule }: Entry, minInput: number): Uint8Array => {
+	const write = ({ back, ids, rule }: Entry, minInput: number): Uint8Array => {
 		const bytes = new Bytes();
 		const writeClasses = (part: number[]): void => {
 			for (const id of part) {
@@ -390,7 +420,9 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 		};
 		if (isChained) {
 			const inputEnd = Math.min(ids.length, Math.max(rule.input.length - 1, minInput));
-			bytes.u16(0).u16(inputEnd + 1);
+			bytes.u16(back.length);
+			writeClasses(back);
+			bytes.u16(inputEnd + 1);
 			writeClasses(ids.slice(0, inputEnd));
 			bytes.u16(ids.length - inputEnd);
 			writeClasses(ids.slice(inputEnd));
@@ -421,6 +453,10 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 			}
 			const ruleSet = new Table();
 			const ordered = odds ? likeliestFirst(entries, other => alike[other - 1]!.odds) : entries;
+			// it would look for the next two glyphs, and rules that look back are not close to those
+			if (odds && ordered.length > MAX_SLOW_RULES && ordered.some(({ back }) => back.length > 0)) {
+				return undefined;
+			}
 			// it can only skip runs, or the whole list, if the second glyph is part of the input
 			const minInput = odds && ordered.length > MAX_SLOW_RULES ? 1 : 0;
 			ruleSet.bytes.u16(ordered.length);
@@ -458,7 +494,7 @@ function encodeRules(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?:
 		if (part.length === 1) {
 			return single(part[0]!, indexOf);
 		}
-		return part.some(rule => rule.back?.length) ? undefined : classSubtable(part, isChained, indexOf, odds);
+		return classSubtable(part, isChained, indexOf, odds);
 	};
 	// One broad rule can keep a whole list from packing. HarfBuzz searches the line again for each subtable, so each one
 	// takes as many of the rules that are left as it can.
@@ -578,6 +614,9 @@ export function buildGsub(topLevel: Lookup[], feature: string, opcodes: Opcodes,
 	function encode(lookup: Lookup): Encoded {
 		if (lookup.replace) {
 			return encodeReplacements(lookup.replace);
+		}
+		if (lookup.shifts) {
+			return { type: 1, subtables: lookup.shifts.map(shift => shiftSubtable(shift)) };
 		}
 		if (lookup.join) {
 			return { type: 4, subtables: [joinSubtable(lookup.join)] };
