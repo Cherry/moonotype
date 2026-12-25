@@ -159,6 +159,24 @@ export function drawText(text: string, letter: (char: string) => { glyph: number
 	return { advance: pen, bearing: box[0]!, glyf: glyf.append(parts.done()).done() };
 }
 
+/** A closed shape for a character that the source font does not have. The points of a round one pull on its edge, and are not on it. */
+export function drawShape(advance: number, points: [x: number, y: number][], isRound = false): Outline {
+	const [xs, ys] = [points.map(([x]) => x), points.map(([, y]) => y)] as const;
+	const glyf = new Bytes().i16(1).i16(Math.min(...xs))
+		.i16(Math.min(...ys))
+		.i16(Math.max(...xs))
+		.i16(Math.max(...ys))
+		.u16(points.length - 1)
+		.u16(0)
+		.append(new Uint8Array(points.length).fill(isRound ? 0 : 1));
+	for (const coordinates of [xs, ys]) {
+		for (const [index, value] of coordinates.entries()) {
+			glyf.i16(value - (coordinates[index - 1] ?? 0));
+		}
+	}
+	return { advance, bearing: Math.min(...xs), glyf: glyf.done() };
+}
+
 export class SourceFont {
 	private readonly glyphFor: (codepoint: number) => number;
 	readonly tables: Tables;

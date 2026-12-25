@@ -6,7 +6,9 @@ A font that runs Lua. Type a program, and the font draws its output on the lines
 for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end
 ```
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (274 KiB).
+It can also run snake. The game is one line of Lua, and you play it by typing `w`, `a`, `s` and `d` into a string at the start of it.
+
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (276 KiB).
 
 ## Using it
 
@@ -33,6 +35,8 @@ A small part of Lua:
 - `if`, `while`, `repeat`, `for` with a step, `do` and `break`
 - `..`, `#s`, all six comparisons between strings, and the escapes `\n`, `\t`, `\\`, `\"` and `\'`
 - `print`, `type`, `tostring`, `math.max`, `math.min` and `math.abs`
+- `io.write`, and `s:byte(i)`, which gives the code of one character
+- `·`, `■`, `◆` and `●` in strings, for drawing with. They are printed in colours of their own.
 - calls with one string and no parentheses, like `print "hi"`
 - functions with up to 3 arguments and 3 return values, which can call themselves
 - arrays: `{1, 2, 3}`, `t[i]`, `t[i] = v`, `#t`, arrays in arrays, and swaps like `t[i], t[j] = t[j], t[i]`
@@ -53,12 +57,13 @@ Where it differs from real Lua:
 - All arrays share room for 24 items, given out 6 at a time. An array takes the next 6 when it grows, so it can only do that while nothing else has them. An array that is no longer used keeps its room. Running out is a `no room left for arrays` error.
 - Arrays start at 1 and cannot have gaps: only the item after the last can be added, and only the last can be set to `nil`.
 - Arrays cannot be printed.
+- `s:byte(i)` counts from the start of the string, and cannot read `·`, `■`, `◆` or `●`, or anything after one of them.
 - `ipairs` and `pairs` only work in the header of a `for`, and both go through an array in order. `table.insert` only adds to the end, and `table.remove` only removes from there.
 - Functions of Lua are not values either, and the ones listed above are the only ones.
 - `print` puts a space between values, not a tab, and prints each one as it goes. If a later one fails, the earlier ones have already appeared.
 - Syntax errors other than mismatched blocks and unfinished block comments appear when the program reaches them.
 - There is room for 50 joined strings. `..`, `tostring` and `type` each make one, except that adding to the end of the newest string, as in `s = s .. "*"`, only needs another one every 40 times. Running out is a `no room left for strings` error.
-- Comparing right after `..` in `print` needs parentheses, as in `print((a .. b) == c)`. Arithmetic on a string is an error.
+- Comparing right after `..` in `print` or `io.write` needs parentheses, as in `print((a .. b) == c)`. Arithmetic on a string is an error.
 
 ## Fuel
 
@@ -80,7 +85,7 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
 
-A program also stops after 7,936 steps, so an endless loop cannot freeze a page where the limit is higher.
+A program also stops after 20,224 steps, so an endless loop cannot freeze a page where the limit is higher.
 
 When fuel runs out, the drawn program occasionally loses a word, because HarfBuzz abandons an edit half way. The text itself is not affected.
 

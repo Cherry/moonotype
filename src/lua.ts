@@ -61,7 +61,7 @@ const PRINTED_TENS = '9';
  * running is split into passes that each get a new allowance. Early passes are short because output only gets out of the
  * way between passes. The total keeps an endless loop from freezing the page where the budget is large.
  */
-const RUN_PASSES: [passes: number, ticks: number][] = [[48, 16], [48, 64], [16, 256]];
+const RUN_PASSES: [passes: number, ticks: number][] = [[48, 16], [48, 64], [16, 1024]];
 /** The same allowance limits how much text one pass can fill in. */
 const TEXT_PASSES = 64;
 /** Spare glyphs to delete whenever memory grows, so that the growth does not count towards that allowance either. */
@@ -81,7 +81,9 @@ export const PAGE_WIDTH = 80;
 /** Tabs go to the next multiple of this many characters. */
 const TAB_WIDTH = 8;
 
-export const CHARACTERS = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(32 + index));
+/** Characters to draw with, in the order that Lua sorts them. To Lua, each of these is several bytes. */
+const SHAPES = ['·', '■', '◆', '●'];
+export const CHARACTERS = [...Array.from({ length: 95 }, (_, index) => String.fromCodePoint(32 + index)), ...SHAPES];
 /** What a backslash and the character after it stand for. */
 const ESCAPES: Record<string, string> = { 'n': '\n', 't': '\t', '"': '"', '\'': '\'', '\\': '\\' };
 /** Everything that can be in a string, in the order that Lua sorts it. */
@@ -128,7 +130,7 @@ const EXTREMES = ['max', 'min'];
 /** Functions of Lua that take one value, by the token that calls them. */
 const FUNCTIONS: Record<string, string> = { 'math.abs(': 'abs', 'table.remove(': 'remove', 'tostring(': 'tostring', 'type(': 'type' };
 const EXTREME_FUNCTIONS: Record<string, string> = { 'math.max(': 'first of max', 'math.min(': 'first of min' };
-const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), ...DECIDED, ...ARGUMENTS, ...KEPT, ...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS), ...BUILDING, ...READING, ...FINDING, ...WRITING];
+const OPERATORS = ['none', '(', ...Object.keys(PRECEDENCE), 'byte', ...DECIDED, ...ARGUMENTS, ...KEPT, ...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS), ...BUILDING, ...READING, ...FINDING, ...WRITING];
 /** Operators that can skip the stack when a single value follows them. */
 const DIRECT = BINARY.filter(op => op !== '..');
 /** The ones that are joined with that value into one token. */
@@ -158,6 +160,8 @@ export const ERRORS: Record<string, string> = {
 	range: 'number too big',
 	index: 'this only works on an array',
 	length: 'this only works on a string or an array',
+	text: 'this only works on a string',
+	written: 'io.write only takes strings and numbers',
 	gap: 'arrays cannot have gaps',
 	full: 'no room left for arrays',
 	array: 'cannot print an array',
@@ -177,7 +181,7 @@ const BLOCK_WORDS = [...NESTED_WORDS, 'function'];
 /** What `do` and `end` become when they belong to a loop. */
 const LOOP_DOS = new Set(['whiledo', 'fordo']);
 const LOOP_ENDS = ['endwhile', 'endfor'];
-const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return', 'in', 'ipairs(', 'table.insert(', ...Object.keys(FUNCTIONS), ...Object.keys(EXTREME_FUNCTIONS)];
+const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return', 'in', 'ipairs(', 'table.insert(', 'io.write(', ':byte(', ...Object.keys(FUNCTIONS), ...Object.keys(EXTREME_FUNCTIONS)];
 /** Arrays have no other keys, and Lua does not say which order `pairs` goes in. */
 const ALIASES: Record<string, string> = { 'pairs(': 'ipairs(' };
 const UNNESTED_WORDS = [...PLAIN_WORDS, ...Object.keys(ALIASES)];
@@ -390,12 +394,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			[`index id${slot}`, [`id${slot}`, '[']],
 			[`# id${slot}`, ['#', `id${slot}`]],
 			[`insert id${slot}`, ['table.insert(', `id${slot}`, ',']],
+			[`:byte id${slot}`, [':byte(', `id${slot}`, ')']],
 			...depths.flatMap((depth): [string, string[]][] => [
 				[`for${depth} id${slot}`, [`for${depth}`, `id${slot}`, '=']],
 				...['if', 'elseif', 'while', 'until'].map((word): [string, string[]] => [`${word}${depth} id${slot}`, [`${word}${depth}`, `id${slot}`]]),
 			]),
 		]),
-		...strings.map((name): [string, string[]] => [`print ${name}`, ['print(', name, ')']]),
+		...strings.flatMap((name): [string, string[]][] => [
+			[`print ${name}`, ['print(', name, ')']],
+			[`write ${name}`, ['io.write(', name, ')']],
+		]),
 		...JOINED.flatMap(op => [...ints, ...identifiers].map((value): [string, string[]] => [`${direct(op)} ${value}`, [direct(op), value]])),
 	];
 	const tokenNames = [...new Set([
@@ -464,6 +472,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// what a function returned, with this many values left
 		'print 2',
 		'print 3',
+		// the same for `io.write`
+		'write()',
+		'write..',
+		'write 2',
+		'write 3',
 		...['if', 'while', 'until', 'start', 'limit', 'step', 'each', 'each do'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
 	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'copy left', 'copy right', 'write', 'measure', 'take back', 'spread 2', 'spread 3', 'halt'];
@@ -1298,9 +1311,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	])]);
 	const countCharacter = raw('count character', [machine.head, ...walking, ...firstCursor.all], [
 		{ input: [head, walking, [firstCursor.end]], actions: [[2, remove], [1, machine.setter(0)]] },
+		...SHAPES.map((char): Rule => {
+			return { input: [head, walking, [firstCursor.at.get(char)!]], actions: [[2, firstCursor.move], ...inOrder(range(Buffer.byteLength(char)).map(() => increment('A')))] };
+		}),
 		{ input: [head, walking, firstCursor.all], actions: [[2, firstCursor.move], [0, increment('A')]] },
 	]);
-	/** Adds the number of characters from the first cursor to the end of its string to A. */
+	/** Adds the length of the text from the first cursor to the end of its string to A. */
 	const countText = sequence('count characters', [
 		leaveStart(firstCursor),
 		whileWalking('count characters', countCharacter),
@@ -1405,7 +1421,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	]);
 	const pushUnary = pushFrame('push operator', () => []);
 	const pushBinary = pushFrame('push operator and A', depth => [allocate(`STACK${depth}`), copy(`A>STACK${depth}`)]);
-	const push = (op: string): Lookup[] => [BINARY.includes(op) || DECIDED.includes(op) ? pushBinary : pushUnary, assign(`TOP:${op}`)];
+	const push = (op: string): Lookup[] => [BINARY.includes(op) || DECIDED.includes(op) || op === 'byte' ? pushBinary : pushUnary, assign(`TOP:${op}`)];
 	const falsy = typed(...FALSY);
 	const pushLogic: Record<string, Lookup> = {
 		and: machine.proc('push and', [
@@ -2039,6 +2055,104 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	]);
 	const checkNumber = machine.proc('check number', [{ when: { [typeOfA]: [...NUMBER, ...errorTypes] } }, { set: setType('arithmetic') }]);
 
+	const isShape = (char: string): boolean => SHAPES.includes(char);
+	const placeCursor = replace('place cursor', [...plainText, ...escapedText].map(([char, glyph]) => [glyph, [glyph, firstCursor.at.get(char)!]]));
+	const [severalBytes, singleBytes] = [true, false].map(wanted => plainText.filter(([char]) => isShape(char) === wanted).map(([, glyph]) => glyph)) as [number[], number[]];
+	/** Moves the first cursor this many characters, without going back to HEAD for each of them. */
+	const walkText = memo((count: number): Lookup => {
+		const { all, end } = firstCursor;
+		const step = (input: GlyphSet[]): Rule => {
+			const more: Rule['actions'] = count > 1 ? [[input.length - 1, walkText(count - 1)]] : [];
+			return { input, actions: [[input.length - 1, placeCursor], [0, remove], ...more] };
+		};
+		const walk = raw(`walk ${count}`, all, [
+			{ input: [all, ...range(count).map(() => singleBytes)], actions: [[count, placeCursor], [0, remove]] },
+			step([all, escaped.map(({ lead }) => lead), escapedGlyphs]),
+			step([all, singleBytes]),
+			// Lua counts bytes, so counting stops here
+			{ input: [all, severalBytes], actions: [[1, placeCursor], [0, remove]] },
+			{ input: [all], actions: [[0, replace('end cursor', all.map(glyph => [glyph, [end]]))]] },
+		]);
+		return { ...walk, seesText: true };
+	});
+	const walkTen = raw('walk ten', [machine.head, ...firstCursor.all], [{ input: [head, firstCursor.all], actions: [[1, walkText(10)]] }]);
+	const walkBy = (column: number, cursors: number[], actionsFor: (count: number) => Rule['actions']): Lookup => raw(
+		`walk by B.${column}`,
+		[machine.head, ...seeing([`B.${column}`]), ...firstCursor.all],
+		range(10).slice(1).map((count): Rule => {
+			return { input: [head, digit[count]!, cursors], actions: actionsFor(count) };
+		}),
+	);
+	const jumpAhead = memo((count: number): Lookup => {
+		return { ...raw(`jump ahead ${count}`, firstCursor.all, [{ input: [firstCursor.all, ...range(count).map(() => singleBytes)], actions: [[count, placeCursor], [0, remove]] }]), seesText: true };
+	});
+	const walkToByte = [
+		// one jump saves trips from HEAD, but HarfBuzz cannot match more glyphs than about this at once
+		walkBy(1, [firstCursor.begin], count => (count > 6 ? [] : [[2, jumpAhead(10 * count)]])),
+		// where that did not work, the cursor is still at the start
+		walkBy(1, [firstCursor.begin], count => inOrder(range(count).map(() => walkTen))),
+		walkBy(0, firstCursor.all, count => [[2, walkText(count)]]),
+		walkBy(2, firstCursor.all, count => inOrder(range(10 * count).map(() => walkTen))),
+	];
+	const decrementDigit: Lookup = { name: 'decrement digit of B', filter: seeing(cellsOf('B', DIGIT_COLUMNS)) };
+	decrementDigit.rules = [
+		...range(9).map((value): Rule => {
+			return { input: [digit[value + 1]!], actions: [[0, machine.setter(value)]] };
+		}),
+		{ input: [digit[0]!, seeing(cellsOf('B', DIGIT_COLUMNS))], actions: [[1, decrementDigit], [0, machine.setter(9)]] },
+	];
+	/** Joined strings are walked one character at a time, because the next one can be in another piece. */
+	const walkJoined = sequence('walk joined text', [
+		sides[0]!.open,
+		sides[0]!.refill,
+		whileWalking('walk joined text', sequence('next character', [
+			machine.proc('decrement B', [{ at: { 'B.0': decrementDigit } }]),
+			ifDigits('more to walk', 'B', 0, [
+				raw('next in joined text', [machine.head, ...walking, ...firstCursor.all], [
+					{ input: [head, walking, [firstCursor.end, ...SHAPES.map(char => firstCursor.at.get(char)!)]], actions: [[1, machine.setter(0)]] },
+					{ input: [head, walking, firstCursor.all], actions: [[2, firstCursor.move]] },
+				]),
+				sides[0]!.refill,
+			], [assign(`${STARTED}:${NO}`)]),
+		])),
+		sides[0]!.close,
+	], { [STARTED]: YES });
+	// Every rule that is tried makes a trip to the cursor, so this has one for each digit instead of one for each character.
+	const codes = new Map(TEXT_CHARACTERS.filter(char => !isShape(char)).map(char => [char, char.codePointAt(0)!]));
+	const setCodeDigit = [1, 10, 100].map((unit, column) => machine.proc(`digit ${column} of byte`, range(10).map((value): ProcRule => {
+		const matching = codes.entries().filter(([, code]) => Math.floor(code / unit) % 10 === value);
+		return { find: matching.map(([char]) => firstCursor.at.get(char)!).toArray(), set: { [`A.${column}`]: String(value) } };
+	}).filter(({ find }) => find!.length > 0)));
+	const byteAtCursor = sequence('byte at cursor', [
+		...setCodeDigit,
+		machine.proc('leave cursor', [
+			{ find: [firstCursor.begin, firstCursor.end], at: { [FOUND]: remove }, set: setType('nil') },
+			{ find: SHAPES.map(char => firstCursor.at.get(char)!), at: { [FOUND]: remove }, call: [raise('unsupported')] },
+			{ find: firstCursor.all, at: { [FOUND]: remove } },
+		]),
+	], setType('int'));
+	/** Turns the string in A into the code of the character that B says. */
+	const byteAt = machine.proc('byte', [
+		{ when: { [typeOfA]: errorTypes } },
+		...errorTypes.map((error): ProcRule => {
+			return { when: { [typeOfB]: error }, set: { [typeOfA]: error } };
+		}),
+		{ when: { ...isText('A'), [typeOfB]: INT }, call: [ifDigits('byte 0', 'B', 0, [
+			hasThird,
+			machine.proc('walk to byte', [
+				{ when: isJoined('A'), call: [walkJoined] },
+				{ call: [findText('A', firstCursor), ...walkToByte] },
+			]),
+			clearRest('A'),
+			byteAtCursor,
+		], [nilA])] },
+		// counting from the end
+		{ when: { ...isText('A'), [typeOfB]: NEG }, call: [ifMatters('byte from end', [raise('unsupported')], [nilA])] },
+		{ when: isText('A'), set: setType('arithmetic') },
+		{ call: [ifMatters('byte', [raise('text')], [nilA])] },
+	]);
+	const byteTokens = identifiers.map(name => `:byte ${name}`);
+
 	// ---- arrays -----------------------------------------------------------------------------------------------------
 
 	// Each item is a register, which is added the first time it is written. Memory is given out a block at a time and never
@@ -2361,6 +2475,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			{ when: { TOKEN: `endwhile${depth}` }, call: [jumpBack[depth]!] },
 			{ when: { TOKEN: `endfor${depth}` }, call: [repeatLoop[depth]!] },
 		]),
+		{ when: { TOKEN: 'io.write(' }, set: { ...operand, THEN: 'write()' }, call: [next] },
+		...strings.map((name, index): ProcRule => {
+			return { when: { TOKEN: `write ${name}` }, call: [printString[index]!, next] };
+		}),
 		syntaxError,
 	]);
 	const runLocal = machine.proc('local', [...firstTarget('assign local'), syntaxError]);
@@ -2430,6 +2548,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// a call without arguments passes a nil that the function has no parameter for
 		{ when: { TOP: CALLS, TOKEN: ')' }, set: { ...operator, ...setType('nil') } },
 		{ when: { THEN: 'print()', TOP: 'none', TOKEN: ')' }, set: statement, call: [next, endLine] },
+		{ when: { THEN: 'write()', TOP: 'none', TOKEN: ')' }, set: statement, call: [next] },
+		{ when: { TOP: 'byte', TOKEN: ')' }, set: { ...operator, ...setType('int'), ...twoDigits(1) }, call: [clearRest('A')] },
 		syntaxError,
 	]);
 
@@ -2441,6 +2561,14 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: ',' }, set: { ...operand, THEN: 'print' }, call: [printValue, print(' '), next] },
 		{ when: { TOKEN: '..' }, set: { ...operand, THEN: 'print..' }, call: [printValue, next] },
 		{ when: { TOKEN: ')' }, set: statement, call: [printValue, endLine, next] },
+		syntaxError,
+	]);
+	const finishWrite = machine.proc('finish write', [
+		{ when: isJoined('A'), call: [writeJoined] },
+		{ when: { [typeOfA]: notText }, call: [raise('written')] },
+		{ when: { TOKEN: ',' }, set: { ...operand, THEN: 'write()' }, call: [printValue, next] },
+		{ when: { TOKEN: '..' }, set: { ...operand, THEN: 'write..' }, call: [printValue, next] },
+		{ when: { TOKEN: ')' }, set: statement, call: [printValue, next] },
 		syntaxError,
 	]);
 	/** Evaluates a value that there is no variable for. */
@@ -2523,6 +2651,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: isJoined('A'), call: [writeJoined] },
 		{ when: { THEN: 'print 3' }, set: { THEN: 'print 2' }, call: [printValue, print(' '), copy('MIDDLE>A')] },
 		{ when: { THEN: 'print 2' }, set: { THEN: 'print' }, call: [printValue, print(' '), copy('LAST>A')] },
+		{ when: { [typeOfA]: notText }, call: [raise('written')] },
+		{ when: { THEN: 'write 3' }, set: { THEN: 'write 2' }, call: [printValue, copy('MIDDLE>A')] },
+		{ when: { THEN: 'write 2' }, set: { THEN: 'write()' }, call: [printValue, copy('LAST>A')] },
 	]);
 	const finish = machine.proc('finish', [
 		...raiseErrors,
@@ -2535,14 +2666,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			.flatMap(([name, lookups]) => lookups.map((lookup, index): ProcRule => {
 				return { when: { THEN: `${name}${index}` }, call: [lookup] };
 			})),
+		{ when: { THEN: ['write()', 'write..'] }, call: [finishWrite] },
 		{ when: { THEN: ['return 2', 'return 3'] }, call: [finishReturn] },
-		{ when: { THEN: ['print 2', 'print 3'] }, call: [finishValues] },
+		{ when: { THEN: ['print 2', 'print 3', 'write 2', 'write 3'] }, call: [finishValues] },
 	]);
 
 	const atLeast = (precedence: number): string[] => [...Object.keys(PRECEDENCE), ...DECIDED].filter(op => PRECEDENCE[op.replace(' decided', '')]! >= precedence);
 	/** Every token that starts with one of these operators. */
 	const operatorTokens = (ops: string[]): string[] => ops.flatMap(op => [op, ...startingWith(direct(op))]);
-	const printing = ['print()', 'print', 'print..'];
+	const joining = ['print..', 'write..'];
+	const printing = ['print()', 'print', 'write()', ...joining];
 	const printingList = ['print()', 'print'];
 	// Most operands in real programs are small literals, and those can be worked into A without loading B, which would mean
 	// clearing the rest of it and then looking through it for the digits that are not there.
@@ -2708,6 +2841,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			// the first of two values would be where to insert the second
 			{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ')' }, call: [raise('unsupported')] },
 			ends({ THEN: printingList, TOP: 'none', TOKEN: ')' }, [], { THEN: `print ${count}` }),
+			ends({ THEN: 'write()', TOP: 'none', TOKEN: ')' }, [], { THEN: `write ${count}` }),
 			// in the middle of an expression, or of a list
 			ends({ TOKEN: [',', '][', ...operatorTokens(BINARY)] }, []),
 			ends({ THEN: 'assign0', TOP: 'none' }, [
@@ -2727,16 +2861,17 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOP: [...FIRST_OF, ...EXTREMES], TOKEN: ',' }, set: operand, call: [foldArgument, next] },
 		{ when: { TOP: FIRST_OF, TOKEN: ')' }, call: [checkNumber, ...finishFunction] },
 		{ when: { TOP: EXTREMES, TOKEN: ')' }, call: [pickExtreme, ...finishFunction] },
+		{ when: { TOP: 'byte', TOKEN: ')' }, call: [copy('A>B'), loadLeft, byteAt, ...finishFunction] },
 		{ when: { TOP: 'abs', TOKEN: ')' }, call: [absolute, ...finishFunction] },
 		{ when: { TOP: 'type', TOKEN: ')' }, call: [findType] },
 		{ when: { TOP: 'tostring', TOKEN: ')' }, call: [toString] },
 		{ when: { TOP: 'remove', TOKEN: ')' }, call: [ifMatters('remove', [removeLast], [nilA]), ...finishFunction] },
-		// removing an item before the end
-		{ when: { TOP: 'remove', TOKEN: ',' }, call: [raise('unsupported')] },
+		// removing an item before the end, or the codes of several characters
+		{ when: { TOP: ['remove', 'byte'], TOKEN: ',' }, call: [raise('unsupported')] },
 		syntaxError,
 	]);
 	const runOperator = machine.proc('operator', [
-		{ when: { THEN: 'print..', TOP: 'none', TOKEN: operatorTokens([...COMPARISONS, 'and', 'or']) }, call: [raise('compared')] },
+		{ when: { THEN: joining, TOP: 'none', TOKEN: operatorTokens([...COMPARISONS, 'and', 'or']) }, call: [raise('compared')] },
 		// most operators have nothing on the stack before them, and this is a long list to try one by one
 		...joinedRules({ TOP: 'none' }),
 		...[1, 2, 3, 5, 6].map((precedence): ProcRule => {
@@ -2767,6 +2902,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 		{ when: { TOP: LATER_ARGUMENTS.at(-1)!, TOKEN: ',' }, call: [raise('arguments')] },
 		{ when: { TOP: ARGUMENTS, TOKEN: ')' }, call: [checkArgument('check last argument', [callFunction])] },
+		{ when: { TOKEN: [':byte(', ...byteTokens] }, call: [machine.proc('start byte', [
+			{ when: { TOKEN: ':byte(' }, set: operand, call: [next, ...push('byte')] },
+			{ call: [loadVariable('B'), byteAt, next] },
+		])] },
 		{ when: { TOP: 'none' }, call: [finish] },
 		{ when: { TOP: WRITING, THEN: 'discard' }, set: statement, call: [writeItem, popFrame] },
 		{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ')' }, set: statement, call: [append, popFrame, next] },
@@ -2774,7 +2913,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ',' }, call: [raise('unsupported')] },
 		{ when: { TOP: WRITING, THEN: 'items', TOKEN: ',' }, set: { ...operand, THEN: 'items kept' }, call: [allocate('TEMP0'), copy('A>TEMP0'), next] },
 		{ when: { TOP: WRITING, THEN: 'items kept' }, set: statement, call: [writeItem, popFrame, copy('TEMP0>A'), writeItem, popFrame] },
-		{ when: { TOP: [...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS)] }, call: [finishLibrary] },
+		{ when: { TOP: [...FIRST_OF, ...EXTREMES, ...Object.values(FUNCTIONS), 'byte'] }, call: [finishLibrary] },
 		{ call: [reduce] },
 	]);
 
@@ -2832,6 +2971,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...JOINED.flatMap(op => ints.slice(10).map(name => `${direct(op)} ${name}`)),
 		...CALLS,
 		...Object.keys(EXTREME_FUNCTIONS),
+		':byte(',
+		...byteTokens,
 		'{',
 	].filter(name => name !== '..');
 	const declareB = machine.proc('declare B', [{ find: tokensOf(needsB), call: [allocate('B')] }], [eof]);
@@ -3224,7 +3365,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinNames('call', [], ['('], slot => CALLS[slot]!),
 		joinNames('index', [], ['['], slot => `index id${slot}`),
 		// this is the length of the item, or of what the function returns
-		{ input: [[token('#')], tokensOf(identifiers), tokensOf(['[', '(', ...strings])], actions: [] },
+		{ input: [[token('#')], tokensOf(identifiers), tokensOf(['[', '(', ':byte(', ...strings])], actions: [] },
+		joinNames(':byte', [':byte('], [')'], slot => byteTokens[slot]!),
 		joinNames('length', ['#'], [], slot => `# id${slot}`),
 		joinInto(']=', [[token(']')], [token('=')]], 0, [[']', ']=']]),
 		joinInto('][', [[token(']')], [token('[')]], 0, [[']', '][']]),
@@ -3244,11 +3386,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinIndex([sums, [']=']], setSumTokens),
 	]);
 	const literalDigits = tokensOf(numbered('digit', 10));
-	const valueEnds = [...tokensOf([...atoms, ')', ']', ...lengthTokens]), ...literalDigits];
+	const valueEnds = [...tokensOf([...atoms, ')', ']', ...lengthTokens, ...byteTokens]), ...literalDigits];
 	// an operator can skip the stack if a single value comes after it, and then nothing that binds tighter
 	const markDirect = amongText('direct operators', [1, 2, 3, 5, 6].flatMap((precedence) => {
 		const ops = DIRECT.filter(op => PRECEDENCE[op] === precedence);
-		const tighter = new Set(BINARY.filter(op => PRECEDENCE[op]! > precedence));
+		const tighter = new Set([...BINARY.filter(op => PRECEDENCE[op]! > precedence), ':byte(', ...byteTokens]);
 		const after = tokensOf(tokenNames.filter(name => !/^digit\d$/.test(name) && !tighter.has(name)));
 		const mark = replace(`direct ${precedence}`, ops.map(op => [token(op), [token(direct(op))]]));
 		return range(DIGITS - 1).map((more): Rule => {
@@ -3279,6 +3421,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...joinEach,
 		joinInto('print string', [[token('print')], tokensOf(strings)], 1, strings.map(name => [name, `print ${name}`])),
 		joinInto('print', [[token('print(')], tokensOf([...identifiers, ...strings]), [token(')')]], 1, [...identifiers, ...strings].map(name => [name, `print ${name}`])),
+		joinInto('write', [[token('io.write(')], tokensOf(strings), [token(')')]], 1, strings.map(name => [name, `write ${name}`])),
 		...depths.flatMap(depth => [
 			joinNames(`for${depth}`, [`for${depth}`], ['='], slot => `for${depth} id${slot}`),
 			...['if', 'elseif', 'while', 'until'].map(word => joinNames(`${word}${depth}`, [`${word}${depth}`], [], slot => `${word}${depth} id${slot}`)),

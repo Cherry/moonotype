@@ -107,6 +107,12 @@ describe('programs', () => {
 		['calls in an assignment to several names', 'local function f(x) local p, q = x, x * 2 p, q = q, p return p end local a, b, c = 5, f(1) + f(2) * 3 - 1, f(f(3)) - 6 print(a, b, c)', '5 13 6\n'],
 		['calls while swapping items', 'local function f(x) return x end local t = {1, 2} t[1], t[f(2)] = f(t[2]) - 5, f(t[1]) + 5 print(t[1], t[2])', '-3 6\n'],
 		['a number that grows deep in a recursion with arrays around', 'local t, u = {1,2,3,4,5,6}, {1,2,3,4,5,6} local function f(n) if n == 0 then return 99999 * 99999 end return f(n - 1) - n end print(f(14), #t + #u)', '9999799896 12\n'],
+		['codes of characters', 'local s = "wasd" print(s:byte(1), s:byte(4), s:byte(), s:byte(5), s:byte(0)) print(("x"):byte() + 1, -s:byte(2), #s + s:byte(2) * 2)', '119 100 119 nil nil\n121 -97 198\n'],
+		['codes of characters far into a string', 'local s = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" print(s:byte(9), s:byte(10), s:byte(60), s:byte(70), s:byte(104), s:byte(105))', '105 106 104 114 122 nil\n'],
+		['codes of characters after escapes', String.raw`local s = "\n23456789\t123456789\"12" print(s:byte(1), s:byte(10), s:byte(19), s:byte(20), s:byte(22))`, '10 9 57 34 50\n'],
+		['codes of characters in a joined string', 'local s = "ab" .. 12 .. "" .. "cd" for i = 1, 7 do io.write(s:byte(i) or "-", " ") end print(s, #s)', '97 98 49 50 99 100 - ab12cd 6\n'],
+		['writing without a new line', String.raw`io.write("a", 1, "b" .. 2) io.write("\n") io.write() io.write("x" .. -5) print("y") local function f() return 1, 2 end io.write(f()) print()`, 'a1b2\nx-5y\n12\n'],
+		['shapes', 'for i = 1, 2 do for j = 1, 2 do if i == j then io.write("■ ") else io.write("· ") end end print() end print("◆" .. "●", #"■", #"·", "■" < "●", "~" < "·")', '■ · \n· ■ \n◆● 3 2 true true\n'],
 		['functions that build strings', 'local function rep(s, n) if n == 0 then return "" end return s .. rep(s, n - 1) end print(rep("ab", 5), #rep("*", 9))', 'ababababab 9\n'],
 		['recursion with several values', 'local function fib(n) if n < 2 then return n, 0 end local a, b = fib(n - 1) return a + b, a end print(fib(12))', '144 89\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
@@ -128,6 +134,11 @@ describe('errors', () => {
 		['1 < nil', 'print(1 < nil)', ERRORS.comparison],
 		['dividing by zero', 'print(1 // 0)', ERRORS.division],
 		['a loop that never steps', 'for i=1,2,0 do end', ERRORS.loop],
+		['the code of a character in a number', 'local x = 5 print(x:byte(1))', ERRORS.text],
+		['the code of a shape', 'print(("a■"):byte(2))', ERRORS.unsupported],
+		['the code of a character after a shape', 'print(("■a"):byte(4))', ERRORS.unsupported],
+		['codes counted from the end', 'print(("abc"):byte(-1))', ERRORS.unsupported],
+		['writing nil', 'io.write(nil)', ERRORS.written],
 		['break outside a loop', 'break', ERRORS.syntax],
 		['an unfinished expression', 'print(1 +)', ERRORS.syntax],
 		['a missing end', 'if true then print(1)', ERRORS.blocks],
@@ -215,8 +226,29 @@ describe('limits', () => {
 		expect(programs.filter(program => measure(program).length > program.length)).toEqual([]);
 	});
 
+	it('plays snake on the website', { timeout: 60000 }, async () => {
+		const page = fs.readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
+		const game = page.match(/<pre class="program[^>]*>(local keys = [^<]*)<\/pre>/)![1]!.replaceAll('&lt;', '<');
+		const play = (keys: string): string[] => run(game.trimEnd().replace(/"\w*"/, () => `"${keys}"`), 3000).output.trimEnd().split('\n');
+		const measure = await loadMeter(font);
+
+		const start = play('');
+		expect(start[0]).toBe('score 0');
+		expect(start[4]).toMatch(/^· · · ◆ /);
+		// the snake grows to four pieces, and then to five when it gets to the apple
+		expect(play('dddss').join('').match(/■/g)).toHaveLength(3);
+		const fed = play('ddddddss');
+		expect(fed[0]).toBe('score 1');
+		expect(fed.join('').match(/■/g)).toHaveLength(4);
+		expect(play('aaaa')[0]).toBe('GAME OVER, score 0');
+		expect(play('ddwwwww')[0]).toBe('GAME OVER, score 0');
+		expect(play('dddda')[0]).toBe('GAME OVER, score 0');
+		const hundredKeys = 'ddddssaawwdd'.repeat(9).slice(0, 100);
+		expect(measure(game.replace(/"\w*"/, () => `"${hundredKeys}"`)).length).toBeLessThan(game.length);
+	});
+
 	it('stops an endless loop however much budget there is', () => {
-		expect(run('while true do end', 5000).error).toBe(ERRORS.steps);
+		expect(run('while true do end', 9000).error).toBe(ERRORS.steps);
 	});
 
 	it('leaves text without a program alone', () => {

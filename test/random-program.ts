@@ -103,6 +103,9 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 				return { text: `math.abs(${values[0]!.text})`, max: values[0]!.max };
 			},
 			() => {
+				return { text: `((${text()}):byte(${below(LENGTH_MAX + 1)}) or 0)`, max: VARIABLE_MAX };
+			},
+			() => {
 				return { text: `math.${pick(['max', 'min'])}(${values.map(value => value.text).join(', ')})`, max: Math.max(largest, VARIABLE_MAX) };
 			},
 		])();
@@ -352,6 +355,9 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		}
 		if (roll < 0.78) {
 			return pick(['print "s"', '--[[ print(1) ]]', 'print(--[[ x ]] 2)']);
+		}
+		if (hasStrings && chance(0.25)) {
+			return `io.write(${text()}, ${number(1).text}${pick(['', ' .. " "'])})`;
 		}
 		return `print(${repeat(1 + below(3), printed).join(', ')})`;
 	}

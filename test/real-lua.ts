@@ -17,8 +17,8 @@ export interface LuaResult {
 /** Whether the font did what real Lua did. The wording of errors differs, so only whether there was one counts. */
 export function isSame(font: LuaResult, lua: LuaResult): boolean {
 	// the font prints each argument as it gets to it, so an error in a later one leaves an unfinished line
-	const output = font.error ? font.output.replace(/[^\n]*$/, '') : font.output;
-	return output === lua.output && Boolean(font.error) === Boolean(lua.error);
+	const finished = (output: string): string => (font.error ? output.replace(/[^\n]*$/, '') : output);
+	return finished(font.output) === finished(lua.output) && Boolean(font.error) === Boolean(lua.error);
 }
 
 // prints with spaces where Lua uses tabs, as the font does
@@ -35,6 +35,11 @@ return { fetch = function(request)
 	end
 	local chunk, problem = load(request:text(), 'program', 't', {
 		print = print, ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, table = table, math = math,
+		io = { write = function(...)
+			for i = 1, select('#', ...) do
+				lines[#lines + 1] = string.rep(select(i, ...), 1)
+			end
+		end },
 	})
 	local ok = false
 	if chunk then
