@@ -179,6 +179,22 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		return `for ${name} = ${range} do ${body} end`;
 	}
 
+	/** Loops over an array, sometimes the same way as a loop around it, and sometimes adding to it on the way. */
+	function eachStatement(depth: number): string {
+		const array = pick(arrays);
+		const value = `v${loopNames.length}`;
+		const outer = loopNames.length;
+		const index = chance(0.5) ? '_' : LOOP_NAMES[outer]!;
+		loopNames.push(value);
+		if (index !== '_') {
+			loopNames.push(index);
+		}
+		const body = block(depth - 1, true);
+		loopNames.length = outer;
+		const grow = chance(0.3) ? `if #${array} < ${ITEMS_MAX} then table.insert(${array}, ${value}) end ` : '';
+		return `for ${index}, ${value} in ipairs(${array}) do ${grow}${body} end`;
+	}
+
 	/** Uses an item whose index is a variable, or a sum with one, because the font has shortcuts for those. */
 	function shortIndexStatement(array: string): string {
 		const variable = pick(names);
@@ -194,7 +210,10 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		return `${variable} = (${number(1).text}) % #${array} + ${1 - offset} ${use}`;
 	}
 
-	function arrayStatement(isInLoop: boolean): string {
+	function arrayStatement(depth: number, isInLoop: boolean): string {
+		if (depth > 0 && chance(0.25)) {
+			return eachStatement(depth);
+		}
 		const array = pick(arrays);
 		if (chance(0.35)) {
 			const couldCall = canCall;
@@ -208,7 +227,7 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 			return `${item(1)} = ${bounded()}`;
 		}
 		if (roll < 0.55) {
-			return `if #${array} < ${ITEMS_MAX} then ${array}[#${array} + 1] = ${bounded()} end`;
+			return `if #${array} < ${ITEMS_MAX} then ${chance(0.5) ? `table.insert(${array}, ${bounded()})` : `${array}[#${array} + 1] = ${bounded()}`} end`;
 		}
 		if (roll < 0.7) {
 			return `if #${array} > 1 then ${array}[#${array}] = nil end`;
@@ -231,7 +250,7 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 
 	function statement(depth: number, isInLoop: boolean): string {
 		if (hasArrays && chance(0.35)) {
-			return arrayStatement(isInLoop);
+			return arrayStatement(depth, isInLoop);
 		}
 		const roll = random();
 		if (depth > 0 && roll < 0.2) {
@@ -304,7 +323,7 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 	}
 
 	const declareArrays = arrays.map(name => `local ${name} = {${repeat(3, () => String(below(1000))).join(', ')}}`);
-	const printArrays = arrays.map(name => `for i = 1, #${name} do print(${name}[i]) end`);
+	const printArrays = arrays.map((name, index) => (index === 0 ? `for i = 1, #${name} do print(${name}[i]) end` : `for i, v in ipairs(${name}) do print(i, v) end`));
 	if (hasFunction) {
 		const { text, hasValue } = functionDefinition();
 		canCall = hasValue;

@@ -58,6 +58,12 @@ describe('programs', () => {
 		['an array that takes up all the memory', 'local t = {} for i = 1, 24 do t[i] = i * i end print(#t, t[1], t[7], t[24])', '24 1 49 576\n'],
 		['room that an array gives back', 'local t = {1, 2, 3, 4, 5, 6, 7} t[7] = nil local u, v, w = {8}, {9}, {10} print(#t, t[6], u[1], v[1], w[1])', '6 6 8 9 10\n'],
 		['skipped indexes are not errors', 'local x print(x and x[1], x and #x, x and x[1] + #x[2])', 'nil nil nil\n'],
+		['looping over an array', 'local t = {4, "b"} for i, v in ipairs(t) do print(i, v) end for i in pairs({7, 8}) do print(i) end', '1 4\n2 b\n1\n2\n'],
+		['loops over arrays that share a name for the index', 'local m = {{1, 2}, {3}} for _, row in ipairs(m) do for _, x in ipairs(row) do print(x) end end', '1\n2\n3\n'],
+		['a loop over an array that changes on the way', 'local t = {1, 2} for i, v in ipairs(t) do if i < 3 then table.insert(t, v * 10) end if i == 4 then t = {} end end print(#t)', '0\n'],
+		['nothing to loop over', 'for i, v in ipairs({}) do print(i, v) end print("done")', 'done\n'],
+		['break out of a loop over an array', 'for _, v in ipairs({1, 2, 3}) do if v == 2 then break end print(v) end for i = 1, 2 do print(i) end', '1\n1\n2\n'],
+		['inserting', 'local t = {{}} table.insert(t, 5) table.insert(t[1], {6, 7}) table.insert(t, nil) print(#t, t[2], t[1][1][2])', '2 5 7\n'],
 		['a loop right after another one', 'for i=1,2 do print(i) end while true do print(3) break end', '1\n2\n3\n'],
 	])('%s', (_, program, output) => {
 		expect(run(program)).toEqual({ source: program.padEnd(1500), output });
@@ -77,6 +83,8 @@ describe('programs', () => {
 		['a new array for each call', 'local function new(x) return {x} end local a, b = 0, 0 a = new(1) b = new(2) print(a[1], b[1])', '1 2\n'],
 		['arrays as arguments', 'local function add(t, x) t[#t + 1] = x end local t = {} add(t, 4) add(t, 5) print(#t, t[1], t[2])', '2 4 5\n'],
 		['calls in indexes and items', 'local function f(x) return x + 1 end local t = {f(1), f(f(1))} t[f(0)] = f(t[f(1)]) print(t[1], t[2])', '4 3\n'],
+		['looping over an argument', 'local function sum(t) local n = 0 for _, v in ipairs(t) do n = n + v end return n end print(sum({1, 2, 3}), sum({4}))', '6 4\n'],
+		['inserting what a function that inserts returns', 'local t = {} local function f(n) table.insert(t, n) return n + 1 end table.insert(t, f(1)) print(#t, t[1], t[2])', '2 1 2\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
 	])('functions: %s', (_, program, output) => {
 		expect(run(program, 3000)).toEqual({ source: program.padEnd(3000), output });
@@ -125,7 +133,13 @@ describe('errors', () => {
 		['printing an array', 'print({})', ERRORS.array],
 		['swapping items without a value for each', 'local t = {1, 2} t[1], t[2] = 3', ERRORS.syntax],
 		['calling a function while swapping items', 'local function f() return 1 end local t = {1, 2} t[1], t[2] = 3, f()', ERRORS.calls],
-		['too many names', 'local a = 1 b = 1 c = 1 d = 1 e = 1 f = 1 g = 1 h = 1 i = 1 j = 1 k = 1', ERRORS.variables],
+		['looping over something else', 'for i, v in ipairs("a") do end', ERRORS.index],
+		['other iterators', 'local t = {} for k, v in next, t do end', ERRORS.unsupported],
+		['ipairs outside a loop', 'local t = {} print(ipairs(t))', ERRORS.unsupported],
+		['inserting before the end', 'local t = {1} table.insert(t, 1, 2)', ERRORS.unsupported],
+		['inserting into something else', 'local x = 1 table.insert(x, 1)', ERRORS.index],
+		['recursion inside a loop over an array', 'local function f(t) for _, v in ipairs(t) do f(t) end end f({1})', ERRORS.reentry],
+		['too many names', `${[...'abcdefghijklm'].join(' = 1 ')} = 1`, ERRORS.variables],
 		['a literal with too many digits', 'print(12345678901)', ERRORS.range],
 		['a result with too many digits', 'print(9999999999 + 1)', ERRORS.range],
 	])('%s', (_, program, error) => {

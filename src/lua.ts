@@ -34,7 +34,7 @@ import type {
 export const DIGITS = 10;
 /** Memory only has room for this many at first, and grows when a number needs more. */
 const INITIAL_DIGITS = 2;
-const VARIABLES = 10;
+const VARIABLES = 12;
 /** How deep blocks can be nested outside functions. */
 const MAIN_DEPTH = 5;
 /** Blocks in functions have depths of their own, after those, so a loop there never shares memory with one outside. */
@@ -146,8 +146,11 @@ const BLOCK_WORDS = [...NESTED_WORDS, 'function'];
 /** What `do` and `end` become when they belong to a loop. */
 const LOOP_DOS = new Set(['whiledo', 'fordo']);
 const LOOP_ENDS = ['endwhile', 'endfor'];
-const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return'];
-const UNSUPPORTED_WORDS = ['goto', 'in'];
+const PLAIN_WORDS = ['local', 'then', 'true', 'false', 'nil', 'and', 'or', 'not', 'print(', 'print', 'break', 'return', 'in', 'ipairs(', 'table.insert('];
+/** Arrays have no other keys, and Lua does not say which order `pairs` goes in. */
+const ALIASES: Record<string, string> = { 'pairs(': 'ipairs(' };
+const UNNESTED_WORDS = [...PLAIN_WORDS, ...Object.keys(ALIASES)];
+const UNSUPPORTED_WORDS = ['goto'];
 const SYMBOLS = ['==', '~=', '<=', '>=', '//', '..', '<', '>', '=', '+', '-', '*', '%', '(', ')', ',', ';', '{', '}', '[', ']', '#'];
 const ALPHANUMERIC = CHARACTERS.filter(char => /\w/.test(char));
 
@@ -261,7 +264,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const unresolved = textToken('unresolved');
 
 	const drawings = new Map<number, Drawing>();
-	const wordGlyphs = new Map([...BLOCK_WORDS, ...PLAIN_WORDS].map((name) => {
+	const wordGlyphs = new Map([...BLOCK_WORDS, ...UNNESTED_WORDS].map((name) => {
 		const glyph = machine.glyph(`code ${name}`);
 		const word = name.replace('(', '');
 		drawings.set(glyph, [{ text: word, variant: 'keyword' }, ...(word === name ? [] : [{ text: '(' }])]);
@@ -297,6 +300,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			[`print id${slot}`, ['print(', `id${slot}`, ')']],
 			[`index id${slot}`, [`id${slot}`, '[']],
 			[`# id${slot}`, ['#', `id${slot}`]],
+			[`insert id${slot}`, ['table.insert(', `id${slot}`, ',']],
 			...depths.flatMap((depth): [string, string[]][] => [
 				[`for${depth} id${slot}`, [`for${depth}`, `id${slot}`, '=']],
 				...['if', 'elseif', 'while', 'until'].map((word): [string, string[]] => [`${word}${depth} id${slot}`, [`${word}${depth}`, `id${slot}`]]),
@@ -316,6 +320,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		'resume',
 		']=',
 		'][',
+		// a loop over an array, which is joined into one token for each of its variables
+		...identifiers.flatMap(name => [...numbered('each', BLOCK_DEPTH).map(word => `${word} ${name}`), `of ${name}`]),
 		// an item whose index is only the next token, or that and the sum after it
 		...['item', 'item sum', 'set item', 'set item sum'].flatMap(word => identifiers.map(name => `${word} ${name}`)),
 	])];
@@ -356,11 +362,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// swapping two items, before and after the first value
 		'items',
 		'items kept',
+		'insert',
 		'return',
 		'print()',
 		'print',
 		'print..',
-		...['if', 'while', 'until', 'start', 'limit', 'step'].flatMap(name => numbered(name, BLOCK_DEPTH)),
+		...['if', 'while', 'until', 'start', 'limit', 'step', 'each', 'each do'].flatMap(name => numbered(name, BLOCK_DEPTH)),
 	];
 	const modes = ['statement', 'local', 'assign', 'assign local', 'target', 'target local', 'item target', 'operand', 'operator', 'print', 'halt'];
 	const programPoints = ['before', ...tokenNames];
@@ -378,6 +385,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	];
 	const saved = numbered('SAVED', STACK_DEPTH);
 	const loopVariables = numbered('LOOPVAR', BLOCK_DEPTH);
+	const itemVariables = numbered('ITEMVAR', BLOCK_DEPTH);
 	const targets = numbered('TARGET', TARGETS);
 	/** Which variable to restore from the stack when the function returns. */
 	const restores = numbered('RESTORE', STACK_DEPTH);
@@ -386,13 +394,16 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const slotValues = ['none', ...slots.map(String)];
 	/** What LOOPVAR holds for a loop that has a step. */
 	const stepped = (slot: number): string => `${slot} with step`;
+	/** What it holds for a loop over an array, which keeps the array in LIMIT and the index in STEP. */
+	const ofArray = (slot: number): string => `${slot} of array`;
 
 	for (const [name, values] of control) {
 		machine.addCells([name], values);
 	}
 	machine.addCells(saved, OPERATORS);
 	machine.addCells(targets, slotValues);
-	machine.addCells(loopVariables, [...slotValues, ...slots.map(slot => stepped(slot))]);
+	machine.addCells(loopVariables, [...slotValues, ...slots.map(slot => stepped(slot)), ...slots.map(slot => ofArray(slot))]);
+	machine.addCells(itemVariables, slotValues);
 	machine.addCells(restores, [...slotValues, LAST, ...slots.map(slot => lastToRestore(slot))]);
 	// how many functions are running, and the place in the stack of the parameter being set
 	machine.addCells(['LEVEL'], range(CALL_DEPTH + 1).map(String));
@@ -432,7 +443,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	machine.addCells(sweepCells, range(10).map(String));
 	machine.addGroup(RESULT, ends);
 	const heapCells = [...lengths, 'BLOCKS'];
-	const optionalCells = [...saved, ...restores, ...loopVariables, ...targets.slice(1), 'LEVEL', 'FRAME', ...heapCells];
+	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', ...heapCells];
 	machine.layout([
 		...control.map(([name]) => name),
 		targets[0]!,
@@ -1172,11 +1183,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return { when: { [cell]: String(slot) }, set, call: [copy(`A>VAR${slot}`)] };
 	}));
 	/** Runs a lookup made for the loop's variable, and for whether the loop has a step other than 1. */
-	const byLoopVariable = (name: string, depth: number, callsFor: (slot: number, hasStep: boolean) => Lookup[]): Lookup => machine.proc(
+	const byLoopVariable = (name: string, depth: number, callsFor: (slot: number, hasStep: boolean) => Lookup[], others: ProcRule[] = []): Lookup => machine.proc(
 		`${name} ${depth}`,
-		[false, true].flatMap(hasStep => slots.map((slot) => {
+		[...[false, true].flatMap(hasStep => slots.map((slot) => {
 			return { when: { [loopVariables[depth]!]: hasStep ? stepped(slot) : String(slot) }, call: callsFor(slot, hasStep) };
-		})),
+		})), ...others],
 	);
 	/** Compares the limit with the variable, so LESS means that a loop that counts up has gone past it. */
 	const compareLimit = memo((names: string) => {
@@ -1203,18 +1214,21 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { [type(`VAR${slot}`)]: INT }, call: [increment(`VAR${slot}`)] },
 		{ call: [allocate('B'), copy(`VAR${slot}>A`), clear('B'), machine.proc('B := 1', [{ set: { ...setType('int', 'B'), 'B.0': '1' } }]), operations['+']!, copy(`A>VAR${slot}`)] },
 	]));
+	const finishLoop = depths.map(depth => sequence(`finish loop ${depth}`, [leaveLoop[depth]!, next]));
+	const repeatEach = depths.map((depth): Lookup => {
+		return { name: `repeat each ${depth}` };
+	});
 	const repeatLoop = depths.map((depth) => {
-		const finishLoop = sequence(`finish loop ${depth}`, [leaveLoop[depth]!, next]);
-		const checkSteppedRepeat = checkStep('repeat', depth, jumpBack[depth]!, finishLoop);
+		const checkSteppedRepeat = checkStep('repeat', depth, jumpBack[depth]!, finishLoop[depth]!);
 		return byLoopVariable('repeat loop', depth, (slot, hasStep) => {
 			if (hasStep) {
 				return [copy(`VAR${slot}>A`), copy(`STEP${depth}>B`), operations['+']!, copy(`A>VAR${slot}`), compareLimit(`LIMIT${depth},VAR${slot}`), checkSteppedRepeat];
 			}
 			return [compareLimit(`LIMIT${depth},VAR${slot}`), machine.proc(`repeat check ${depth} ${slot}`, [
 				{ when: { [RESULT]: GREATER }, set: { [RESULT]: EQUAL }, call: [countUp(slot), jumpBack[depth]!] },
-				{ set: { [RESULT]: EQUAL }, call: [finishLoop] },
+				{ set: { [RESULT]: EQUAL }, call: [finishLoop[depth]!] },
 			])];
-		});
+		}, [{ when: { [loopVariables[depth]!]: slots.map(slot => ofArray(slot)) }, call: [repeatEach[depth]!] }]);
 	});
 	// the innermost loop is the deepest one that is switched on
 	let breakLoop = raise('syntax');
@@ -1371,7 +1385,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			call: [allocate(restores[first]!), assign(`${restores[first]!}:${LAST}`)],
 		};
 	})));
-	const canCall = continuations.filter(name => !/^(?:assign|items)/.test(name) && !functionDepths.some(depth => ['start', 'limit', 'step'].some(part => name === `${part}${depth}`)));
+	const canCall = continuations.filter(name => !/^(?:assign|items)/.test(name) && !functionDepths.some(depth => ['start', 'limit', 'step', 'each'].some(part => name === `${part}${depth}`)));
 	const enterFunction = machine.proc('enter function', [
 		{
 			when: { THEN: canCall },
@@ -1456,6 +1470,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// taken back, except that an array which shrinks out of its last block frees that if nothing has been given out since.
 	const indexTokens = identifiers.map(name => `index ${name}`);
 	const lengthTokens = identifiers.map(name => `# ${name}`);
+	const insertTokens = identifiers.map(name => `insert ${name}`);
 	const [directTokens, sumTokens, setTokens, setSumTokens] = ['item', 'item sum', 'set item', 'set item sum'].map(word => identifiers.map(name => `${word} ${name}`)) as [string[], string[], string[], string[]];
 	const nilA = machine.proc('A := nil', [{ set: setType('nil') }]);
 	const sizeOf = (array: number): number => ITEMS - (array * BLOCK_ITEMS);
@@ -1608,16 +1623,54 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		}),
 		{ call: [raise('full')] },
 	]);
+	/** Adds A to the end of the array that is being built or inserted into. */
 	const append = machine.proc('append', [
 		...raiseErrors,
+		{ when: { TOP: WRITING, [typeOfA]: typed('nil') } },
 		{ when: { [typeOfA]: typed('nil') }, call: [raise('gap')] },
 		...BUILDING.map((top, array): ProcRule => {
-			return { when: { TOP: top }, call: [copy('A>B'), machine.proc(`append to ${array}`, range(sizeOf(array) + 1).flatMap(length => appendRules(array, length)))] };
+			return { when: { TOP: [top, WRITING[array]!] }, call: [copy('A>B'), machine.proc(`append to ${array}`, range(sizeOf(array) + 1).flatMap(length => appendRules(array, length)))] };
 		}),
 	]);
 	const closeArray = machine.proc('close array', BUILDING.map((top, array): ProcRule => {
 		return { when: { TOP: top }, set: { ...setType('str'), ...twoDigits(STRINGS + array) }, call: [clearRest('A'), popFrame, next] };
 	}));
+
+	// ---- loops over arrays ------------------------------------------------------------------------------------------
+
+	// The index is kept apart from its variable, because loops inside each other often call theirs the same: `_`.
+	const nextItem = depths.map(depth => machine.proc(`next item ${depth}`, slots.map((slot): ProcRule => {
+		return {
+			when: { [loopVariables[depth]!]: ofArray(slot) },
+			call: [
+				copy(`A>STEP${depth}`),
+				copy(`A>VAR${slot}`),
+				machine.proc(`read each ${depth}`, readAt.map((read, array) => {
+					return { when: { [`LIMIT${depth}.0`]: String(array) }, call: [read] };
+				})),
+			],
+		};
+	})));
+	/** Goes on with the item in A, or stops if there is none. */
+	const checkItem = (name: string, depth: number, go: Lookup, stop: Lookup): Lookup => machine.proc(`${name} each ${depth}`, [
+		{ when: { [typeOfA]: typed('nil') }, call: [stop] },
+		...slots.map((slot): ProcRule => {
+			return { when: { [itemVariables[depth]!]: String(slot) }, call: [copy(`A>VAR${slot}`), go] };
+		}),
+		{ call: [go] },
+	]);
+	const firstIndex = machine.proc('A := 1', [{ set: { ...setType('int'), ...twoDigits(1) } }]);
+	const enterEach = depths.map(depth => sequence(`enter each ${depth}`, [
+		copy(`A>LIMIT${depth}`),
+		firstIndex,
+		nextItem[depth]!,
+		checkItem('enter', depth, next, exitLoop[depth]!),
+	]));
+	for (const depth of depths) {
+		machine.define(repeatEach[depth]!, [{
+			call: [copy(`STEP${depth}>A`), increment('A'), nextItem[depth]!, checkItem('repeat', depth, jumpBack[depth]!, finishLoop[depth]!)],
+		}]);
+	}
 
 	// ---- statements -------------------------------------------------------------------------------------------------
 
@@ -1644,6 +1697,12 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const firstTarget = (mode: string): ProcRule[] => slots.map((slot) => {
 		return { when: { TOKEN: `id${slot}` }, set: { MODE: mode, TARGET0: String(slot) }, call: [next] };
 	});
+	const setItemVariable = depths.map(depth => machine.proc(`set item variable ${depth}`, [
+		...slots.map((slot): ProcRule => {
+			return { when: { TOKEN: `of id${slot}` }, set: { [itemVariables[depth]!]: String(slot) }, call: [next] };
+		}),
+		{ set: { [itemVariables[depth]!]: 'none' } },
+	]));
 	const runStatement = machine.proc('statement', [
 		...slots.map((slot): ProcRule => {
 			return { when: { TOKEN: `set${slot}` }, set: { ...operand, THEN: 'single', TARGET0: String(slot) }, call: [next] };
@@ -1669,6 +1728,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOKEN: setSumTokens }, set: { ...operand, THEN: 'discard' }, call: findDirectly(loadSum) },
 		{ when: { TOKEN: directTokens }, set: { MODE: 'item target', THEN: 'discard' }, call: findDirectly(loadIndex) },
 		{ when: { TOKEN: sumTokens }, set: { MODE: 'item target', THEN: 'discard' }, call: findDirectly(loadSum) },
+		{ when: { TOKEN: insertTokens }, set: { ...operand, THEN: 'insert' }, call: [loadVariable('A'), openWrite, next] },
+		{ when: { TOKEN: 'table.insert(' }, set: { ...operand, THEN: 'insert' }, call: [next] },
 		{ when: { TOKEN: 'resume' }, call: [next] },
 		{ when: { TOKEN: 'return' }, set: { ...operand, THEN: 'return' }, call: [next] },
 		{ when: { TOKEN: ['leave', 'endfunction'] }, set: setType('nil'), call: [returnValue] },
@@ -1682,6 +1743,19 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 					when: { TOKEN: `for${depth} id${slot}` },
 					set: { ...operand, THEN: `start${depth}` },
 					call: [...(depth < MAIN_DEPTH ? [] : [checkReentry[depth - MAIN_DEPTH]!]), allocate(`LIMIT${depth}`), allocate(loopVariables[depth]!), assign(`${loopVariables[depth]!}:${slot}`), next],
+				};
+			}),
+			...slots.map((slot): ProcRule => {
+				return {
+					when: { TOKEN: `each${depth} id${slot}` },
+					set: { ...operand, THEN: `each${depth}` },
+					call: [
+						...(depth < MAIN_DEPTH ? [] : [checkReentry[depth - MAIN_DEPTH]!]),
+						...[`LIMIT${depth}`, `STEP${depth}`, loopVariables[depth]!, itemVariables[depth]!].map(name => allocate(name)),
+						assign(`${loopVariables[depth]!}:${ofArray(slot)}`),
+						next,
+						setItemVariable[depth]!,
+					],
 				};
 			}),
 			{ when: { TOKEN: `do${depth}` }, call: [next] },
@@ -1828,13 +1902,23 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		},
 		syntaxError,
 	]));
+	const finishEach = depths.map(depth => machine.proc(`finish each ${depth}`, [
+		{ when: { TOKEN: ')' }, set: { THEN: `each do${depth}` }, call: [next] },
+		syntaxError,
+	]));
+	const finishEachDo = depths.map(depth => machine.proc(`finish each do ${depth}`, [
+		{ when: { TOKEN: `fordo${depth}`, ...isArray }, set: statement, call: [enterEach[depth]!] },
+		{ when: { TOKEN: `fordo${depth}` }, call: [raise('index')] },
+		syntaxError,
+	]));
 	const finish = machine.proc('finish', [
 		...raiseErrors,
 		{ when: { THEN: ['print()', 'print', 'print..'] }, call: [finishPrint] },
 		{ when: { THEN: 'single' }, call: [storeTarget[0]!, machine.proc('finish single', [{ ...discardNext, call: [next] }, { set: statement }])] },
 		{ when: { THEN: 'return' }, call: [returnValue] },
 		{ when: { THEN: 'discard' }, call: [machine.proc('finish discard', [{ ...discardNext, call: [next] }, { set: statement }])] },
-		...Object.entries({ assign: finishTarget, if: finishIf, while: finishWhile, until: finishUntil, start: finishStart, limit: finishLimit, step: finishStep })
+		{ when: { THEN: 'insert' }, call: [machine.proc('finish insert', [{ when: { TOKEN: ',' }, set: operand, call: [openWrite, next] }, syntaxError])] },
+		...Object.entries({ 'assign': finishTarget, 'if': finishIf, 'while': finishWhile, 'until': finishUntil, 'start': finishStart, 'limit': finishLimit, 'step': finishStep, 'each': finishEach, 'each do': finishEachDo })
 			.flatMap(([name, lookups]) => lookups.map((lookup, index): ProcRule => {
 				return { when: { THEN: `${name}${index}` }, call: [lookup] };
 			})),
@@ -2021,6 +2105,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ when: { TOP: ARGUMENTS, TOKEN: ')' }, call: [checkArgument('check last argument', [callFunction])] },
 		{ when: { TOP: 'none' }, call: [finish] },
 		{ when: { TOP: WRITING, THEN: 'discard' }, set: statement, call: [writeItem, popFrame] },
+		{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ')' }, set: statement, call: [append, popFrame, next] },
+		// inserting before the end
+		{ when: { TOP: WRITING, THEN: 'insert', TOKEN: ',' }, call: [raise('unsupported')] },
 		{ when: { TOP: WRITING, THEN: 'items', TOKEN: ',' }, set: { ...operand, THEN: 'items kept' }, call: [allocate('TEMP0'), copy('A>TEMP0'), next] },
 		{ when: { TOP: WRITING, THEN: 'items kept' }, set: statement, call: [writeItem, popFrame, copy('TEMP0>A'), writeItem, popFrame] },
 		{ call: [reduce] },
@@ -2054,9 +2141,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		[line, [machine.head, line]],
 		[usedSpares, range(SPARES_USED).map(() => spare)],
 	]);
-	const checkProblems = machine.proc('check', Object.entries({ unsupported: 'unsupported', function: 'unsupported', mismatched: 'blocks', unresolved: 'variables' })
-		.map(([name, error]) => {
-			return { find: [token(name)], call: [raise(error)] };
+	const checkProblems = machine.proc('check', Object.entries({ unsupported: ['unsupported', 'function', 'in', 'ipairs('], blocks: ['mismatched'], variables: ['unresolved'] })
+		.map(([error, names]) => {
+			return { find: tokensOf(names), call: [raise(error)] };
 		}), [token('eof')]);
 	// names get their variables in order, so the first one that is missing is the end of them
 	const declareFrom = memoList((slot: number): Lookup[] => (slot === VARIABLES
@@ -2164,7 +2251,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const reject = replace('unsupported', CHARACTERS.map(char => [plain(char), [unsupported, plain(char)]]));
 	const wordMarks = new Map([
 		...BLOCK_WORDS.map((word): [string, number] => [word, undecidedBlocks.get(word)!]),
-		...PLAIN_WORDS.map((word): [string, number] => [word, textToken(word)]),
+		...UNNESTED_WORDS.map((word): [string, number] => [word, textToken(ALIASES[word] ?? word)]),
 	]);
 	const identifierLetter = (isFirst: boolean): Lookup => replace(isFirst ? 'name start' : 'name letter', (isFirst ? nameStarts : ALPHANUMERIC).map(char => [
 		plain(char),
@@ -2493,9 +2580,22 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		});
 	}));
 	const values = [...ints, ...identifiers];
+	const joinItemVariable = replace('join into of', identifiers.map(name => [token(name), [token(`of ${name}`)]]));
+	const joinEach = depths.flatMap((depth): Rule[] => {
+		const joinVariable = replace(`join into each${depth}`, identifiers.map(name => [token(name), [token(`each${depth} ${name}`)]]));
+		const variable = tokensOf(identifiers);
+		const before = [token(`for${depth}`)];
+		const after = [[token('in')], [token('ipairs(')]];
+		return [
+			{ input: [before, variable, ...after], actions: [[3, remove], [2, remove], [1, joinVariable], [0, remove]] },
+			{ input: [before, variable, [token(',')], variable, ...after], actions: [[5, remove], [4, remove], [3, joinItemVariable], [2, remove], [1, joinVariable], [0, remove]] },
+		];
+	});
 	const joinTokens = amongText('join tokens', [
 		joinNames('local set', ['local'], ['='], slot => `set${slot}`),
 		joinNames('set', [], ['='], slot => `set${slot}`),
+		joinNames('insert', ['table.insert('], [','], slot => `insert id${slot}`),
+		...joinEach,
 		joinInto('print string', [[token('print')], tokensOf(strings)], 1, strings.map(name => [name, `print ${name}`])),
 		joinInto('print', [[token('print(')], tokensOf([...identifiers, ...strings]), [token(')')]], 1, [...identifiers, ...strings].map(name => [name, `print ${name}`])),
 		...depths.flatMap(depth => [
