@@ -36,6 +36,15 @@ export interface ProcRule {
 
 export const FOUND = 'found';
 
+/** HarfBuzz only looks at which block of this many glyphs something is in, modulo 64 blocks. */
+const BLOCK = 64;
+/**
+ * HarfBuzz skips a pass at once if nothing on the line is in the same block as the glyphs that the pass starts at. Most
+ * passes start at these, so they are in blocks that programs in the fast tier hardly ever use.
+ */
+export const QUIET = { head: 12, line: 8, strings: 191 };
+type Quiet = keyof typeof QUIET;
+
 /** Cells with more values than this are set in two steps. One step needs a lookup for each value. */
 const MAX_DIRECT_VALUES = 64;
 /** How many procedures can be combined into one lookup. The lookups that set cells also set these, so more would need new ones. */
@@ -55,6 +64,9 @@ export class Machine {
 	/** Cells that take turns in one place in memory, by the name that stands for whichever is there. */
 	private readonly groups = new Map<string, Cell[]>();
 	private readonly setters: Lookup[] = [];
+	/** The next glyph that is free. */
+	private next: number;
+	private readonly quiet = new Map(Object.entries(QUIET).map(([kind, block]) => [kind, block * BLOCK]));
 	/** The lookups that set a cell in two steps, and the glyphs in between. */
 	private readonly placers = new Map<string, Lookup>();
 	private readonly rows = new Map<string, number[]>();
@@ -68,8 +80,8 @@ export class Machine {
 	readonly opcodeSetters: readonly Lookup[];
 
 	constructor(baseGlyphs: number) {
-		this.names.length = baseGlyphs;
-		this.opcodes = Array.from({ length: OPCODES }, (_, index) => this.mark(index === 0 ? 'HEAD' : `HEAD for ${index}`));
+		this.next = baseGlyphs;
+		this.opcodes = Array.from({ length: OPCODES }, (_, index) => this.quietMark('head', index === 0 ? 'HEAD' : `HEAD for ${index}`));
 		this.head = this.opcodes[0]!;
 		this.opcodeSetters = this.opcodes.map((_, index) => this.setter(index));
 	}
@@ -149,8 +161,11 @@ export class Machine {
 
 	/** Adds a visible glyph. */
 	glyph(name: string): number {
-		this.names.push(name);
-		return this.names.length - 1;
+		if (Object.values(QUIET).includes(this.next / BLOCK)) {
+			this.next += BLOCK;
+		}
+		this.names[this.next] = name;
+		return this.next++;
 	}
 
 	/** Adds an invisible glyph that procedures can see. */
@@ -160,15 +175,27 @@ export class Machine {
 		return id;
 	}
 
+	/** Adds an invisible glyph to one of the blocks that are kept for this. */
+	quietMark(kind: Quiet, name: string): number {
+		const id = this.quiet.get(kind)!;
+		this.quiet.set(kind, id + 1);
+		if (id >= (QUIET[kind] + 1) * BLOCK) {
+			throw new Error(`no room for ${name}`);
+		}
+		this.names[id] = name;
+		this.marks.add(id);
+		return id;
+	}
+
 	/** Adds cells that share one list of values. The first value is the one a cell starts with. */
-	addCells(names: string[], values: readonly string[]): void {
+	addCells(names: string[], values: readonly string[], mark = (name: string): number => this.mark(name)): void {
 		const added = names.map((name): Cell => {
 			return { name, values, glyphs: [], order: 0 };
 		});
 		// ids run value by value so that "this value in any cell" is one range in the font
 		for (const value of values) {
 			for (const cell of added) {
-				cell.glyphs.push(this.mark(`${cell.name}=${value}`));
+				cell.glyphs.push(mark(`${cell.name}=${value}`));
 			}
 		}
 		for (const cell of added) {

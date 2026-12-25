@@ -6,7 +6,7 @@ import { buildFont } from '../src/build.ts';
 import { ERRORS, OUT_OF_FUEL } from '../src/lua.ts';
 import { Shaper } from '../src/shape.ts';
 import { loadMeter } from './harfbuzz/index.ts';
-import { randomProgram } from './random-program.ts';
+import { randomProgram, simpleProgram } from './random-program.ts';
 import { hasRealLua, isSame, loadRealLua } from './real-lua.ts';
 
 const font = buildFont();
@@ -23,7 +23,7 @@ const websitePrograms = (): string[] => {
 };
 const websiteProgram = (start: string): string => websitePrograms().find(program => program.startsWith(start))!;
 
-const UNFINISHED = new Set([OUT_OF_FUEL, ERRORS.steps, ERRORS.deep, ERRORS.full, ERRORS.texts]);
+const UNFINISHED = new Set([OUT_OF_FUEL, ERRORS.steps, ERRORS.deep, ERRORS.full, ERRORS.texts, ERRORS.range]);
 const FIZZBUZZ = 'for i=1,15 do if i%15==0 then print("FizzBuzz") elseif i%3==0 then print("Fizz") elseif i%5==0 then print("Buzz") else print(i) end end';
 
 describe('programs', () => {
@@ -146,6 +146,22 @@ describe('programs', () => {
 	});
 });
 
+// the fast tier starts these, and then has to leave them to the slow machine without printing anything twice
+describe('programs that change tiers', () => {
+	it.each([
+		['a number that gets too long', 'print(1) local a = 99 for i = 1, 3 do a = a * a print(a) end print(2)', '1\n9801\n96059601\n', ERRORS.range],
+		['a long number at the very end', 'local a = 1313 print(a) a = a * a print(a)', '1313\n1723969\n', undefined],
+		['an error after some output', 'print(1) local a = nil print(2) print(a + 1)', '1\n2\n', ERRORS.arithmetic],
+		['a long number inside a loop inside a function', 'local function f(n) local s = 1 for i = 1, n do s = s * 100 print(s) end return s end print(f(3))', '100\n10000\n1000000\n1000000\n', undefined],
+		['an item that is not there', 'local t = {4, 5} for i = 1, 3 do print(t[i]) end', '4\n5\nnil\n', undefined],
+		['many rounds', 'local n = 0 for i = 1, 1200 do n = n + 1 end print(n)', '1200\n', undefined],
+	])('%s', (_, program, output, error) => {
+		const result = run(program, 9000);
+		expect(result.output).toBe(output);
+		expect(result.error).toBe(error);
+	});
+});
+
 describe('errors', () => {
 	it.each([
 		['nil + 1', 'print(nil + 1)', ERRORS.arithmetic],
@@ -247,6 +263,16 @@ describe('limits', () => {
 		expect(programs.filter(program => measure(program).length > program.length)).toEqual([]);
 	});
 
+	// these only stay this low if the fast tier runs the whole program
+	it.each([
+		['nested loops with break', 'for n=2,20 do local p=true for d=2,n-1 do if n%d==0 then p=false break end end if p then print(n) end end', 25],
+		['recursion', 'local function f(n) if n < 2 then return 1 end return n * f(n-1) end print(f(10))', 10],
+		['swaps in an array', 'local t = {5, 3, 9, 1, 7} for i=1,#t do for j=1,#t-i do if t[j] > t[j+1] then t[j], t[j+1] = t[j+1], t[j] end end end for i=1,#t do print(t[i]) end', 20],
+	])('needs little fuel for %s', async (_, program, most) => {
+		const measure = await loadMeter(font);
+		expect(measure(program).length).toBeLessThanOrEqual(most);
+	});
+
 	it('plays snake on the website', { timeout: 60000 }, async () => {
 		const game = websiteProgram('local keys = ');
 		const play = (keys: string): string[] => run(game.trimEnd().replace(/"\w*"/, () => `"${keys}"`), 3000).output.trimEnd().split('\n');
@@ -302,12 +328,22 @@ describe('limits', () => {
 
 // scripts/fuzz.ts compares many more
 describe.skipIf(!hasRealLua)('random programs', () => {
-	it.each([0, 25, 50, 75])('do the same as in real Lua, from seed %i', { timeout: 60000 }, async (firstSeed) => {
+	const mixedProgram = (seed: number): string => randomProgram(seed, { hasFunction: seed % 2 === 1, hasArrays: seed % 4 > 1, hasStrings: seed % 8 > 3 });
+	it.each([
+		['mixed', 0, mixedProgram],
+		['mixed', 25, mixedProgram],
+		['mixed', 50, mixedProgram],
+		['mixed', 75, mixedProgram],
+		['simple', 0, simpleProgram],
+		['simple', 25, simpleProgram],
+		['simple', 50, simpleProgram],
+		['simple', 75, simpleProgram],
+	])('do the same as in real Lua: %s ones, from seed %i', { timeout: 60000 }, async (_, firstSeed, makeProgram) => {
 		const realLua = await loadRealLua();
 		const different: unknown[] = [];
 		let compared = 0;
 		for (let seed = firstSeed; seed < firstSeed + 25; seed++) {
-			const program = randomProgram(seed, { hasFunction: seed % 2 === 1, hasArrays: seed % 4 > 1, hasStrings: seed % 8 > 3 });
+			const program = makeProgram(seed);
 			const font = run(program);
 			if (font.error && UNFINISHED.has(font.error)) {
 				continue;

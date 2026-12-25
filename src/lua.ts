@@ -7,10 +7,12 @@
  * 2. Each distinct name gets a variable.
  * 3. The tokens are gathered at the start of the line, away from the text, and common sequences of them are joined into
  *    one token that does the work of all of them.
- * 4. The machine's memory (see machine.ts) appears in front of the tokens.
- * 5. RUN repeats TICK, which looks at MODE and the current token and does one step.
- * 6. Printed strings, until now a single glyph each, are filled in with the characters from the program.
- * 7. The output is laid out in rows. Then every mark is deleted and the output, invisible until now, appears.
+ * 4. If the program only needs the common parts of Lua, it runs right there, among the tokens (see fast.ts). A program that
+ *    finishes like that skips the next two steps.
+ * 5. The machine's memory (see machine.ts) appears in front of the tokens.
+ * 6. RUN repeats TICK, which looks at MODE and the current token and does one step.
+ * 7. Printed strings, until now a single glyph each, are filled in with the characters from the program.
+ * 8. The output is laid out in rows. Then every mark is deleted and the output, invisible until now, appears.
  *
  * If HarfBuzz runs out of budget it stops for good, so nothing can clean up. What shows then is whatever the glyphs draw
  * by themselves: the program, and an error from the glyph at the start of the line that a finished program deletes.
@@ -20,6 +22,7 @@
  *
  *     start, output, HEAD, control cells, [columns: S registers], END, cells added on demand, tokens with PC, text
  */
+import { buildFast, listFastTokens } from './fast.ts';
 import { ROUND_NUMBERS, listInstructions, listItemInstructions } from './fuse.ts';
 import { FOUND, Machine } from './machine.ts';
 
@@ -488,7 +491,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const [agains, bodies] = [numbered('again', REPEATABLE), numbered('body', REPEATABLE)];
 	// what goes around an instruction that is a condition
 	const [branches, exits, entrances, alternatives] = ['branch', 'exit', 'enter', 'elif'].map(word => numbered(word, BLOCK_DEPTH)) as [string[], string[], string[], string[]];
-	const tokenNames = [...new Set([
+	const allTokenNames = [...new Set([
 		...ints,
 		...textTokenNames.filter(name => !name.startsWith('first')),
 		...DIRECT.map(op => direct(op)),
@@ -516,6 +519,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		...bodies,
 		...instructionNames,
 	])];
+	const fastTokens = listFastTokens(allTokenNames, instructions, itemInstructions);
+	// the fast tier needs the glyphs of its tokens to be next to each other
+	const tokenNames = [...fastTokens.keys(), ...allTokenNames.filter(name => !fastTokens.has(name))];
 	const defines = numbered('define', VARIABLES);
 	const tokens = new Map(tokenNames.map(name => [name, machine.mark(`token ${name}`)]));
 	const token = (name: string): number => tokens.get(name)!;
@@ -537,13 +543,13 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const returnPoints = levels.map(level => machine.mark(`return point ${level}`));
 	const spare = machine.mark('spare');
 	/** What spares turn into when they are used, by how many times SPARES_USED it was. */
-	const usedSpares = range(MOST_SPARES_USED).map(index => machine.mark(`used spares ${index + 1}`));
+	const usedSpares = range(MOST_SPARES_USED).map(index => machine.quietMark('line', `used spares ${index + 1}`));
 
 	// one of these is at the start of the line until the program finishes
 	const boot = machine.mark('start boot');
 	const gathered = machine.mark('start gathered');
-	const startIdle = machine.mark('start idle');
-	const startCopying = machine.mark('start copying');
+	const startIdle = machine.quietMark('strings', 'start idle');
+	const startCopying = machine.quietMark('strings', 'start copying');
 	const startDone = machine.mark('start done');
 
 	// ---- memory -----------------------------------------------------------------------------------------------------
@@ -578,8 +584,6 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const retries = depths.flatMap(depth => ['', ...identifiers.map(name => ` ${name}`)].map(end => `retry${depth}${end}`));
 	const programPoints = ['before', ...retries, ...tokenNames];
 	const control: [name: string, values: readonly string[]][] = [
-		// output goes before this
-		['LINE', ['end']],
 		// the current token; the PC is one token ahead. Most rules depend on it, and HarfBuzz is quickest to reject those that
 		// need another glyph right after HEAD
 		['TOKEN', programPoints],
@@ -604,6 +608,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	/** What it holds for a loop over an array, which keeps the array in LIMIT and the index in STEP. */
 	const ofArray = (slot: number): string => `${slot} of array`;
 
+	// output goes before this
+	machine.addCells(['LINE'], ['end'], name => machine.quietMark('line', name));
 	for (const [name, values] of control) {
 		machine.addCells([name], values);
 	}
@@ -669,6 +675,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const heapCells = [...lengths, 'BLOCKS'];
 	const optionalCells = [...saved, ...restores, ...loopVariables, ...itemVariables, ...targets.slice(1), 'LEVEL', 'FRAME', 'TEXTS', 'FOLD', ...heapCells];
 	machine.layout([
+		'LINE',
 		...control.map(([name]) => name),
 		targets[0]!,
 		...COLUMNS.flatMap(column => [`S.${column}`, ...registers.map(register => `${register}.${column}`)]),
@@ -749,7 +756,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const pendingTabs = tabWidths.map(width => machine.glyph(`pending tab ${width}`));
 	const pendingNewline = pendingNewlines[0]!;
 	// a printed string stays like this until the program finishes, which keeps printing quick and output short
-	const references = strings.map(name => machine.mark(`reference ${name}`));
+	const references = strings.map(name => machine.quietMark('strings', `reference ${name}`));
 	const write = (name: string, glyphs: number[]): Lookup => replace(`write ${name}`, [[line, [...glyphs, line]]]);
 	const writeText = (text: string, variant: 'output' | 'error' = 'output'): Lookup => write(text, [...text].map(char => pending.get(variant)!.get(char)!));
 	const print = memo((text: string) => machine.proc(`print ${text}`, [{ at: { LINE: writeText(text) } }]));
@@ -4535,7 +4542,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		const inner = gather;
 		gather = raw(`gather tokens ${level}`, [boot], [{ input: [[boot]], actions: range(16).map(() => [0, inner]) }]);
 	}
-	const finishTokens = replace('points and spares', [
+	const placePoints = replace('points', [
 		...depths.flatMap((depth): [number, number[]][] => [
 			...tokensOf(startingWith(`while${depth}`)).map((glyph): [number, number[]] => [glyph, [pointsOff[depth]!, glyph]]),
 			[token(entrances[depth]!), [pointsOff[depth]!]],
@@ -4543,8 +4550,28 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		]),
 		// the PC gets one token ahead, and must not get to a loop after the function that way
 		[token('endfunction'), tokensOf(['endfunction', ';'])],
-		[token('eof'), [token('eof'), ...range(SPARES).map(() => spare)]],
 	]);
+	const addSpares = replace('spares', [[eof, [eof, ...range(SPARES).map(() => spare)]]]);
+	/** A different one, because the passes of the machine start at LINE. */
+	const fastLine = machine.mark('end of fast output');
+	const fast = buildFast({
+		machine,
+		names: tokenNames,
+		tokens: fastTokens,
+		token,
+		instructions,
+		items: itemInstructions,
+		depths,
+		pointsOff,
+		pointsOn,
+		gathered,
+		finished: startIdle,
+		finishedWithoutStrings: startDone,
+		line: fastLine,
+		newline: pendingNewline,
+		characters: pending.get('output')!,
+		references,
+	});
 
 	// ---- strings ----------------------------------------------------------------------------------------------------
 
@@ -4657,7 +4684,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	]);
 
 	/** What filling in strings still needs once the program has finished. */
-	const kept = new Set([startIdle, line, ...references, ...textStarts, textEnd]);
+	const kept = new Set([startIdle, startDone, line, ...references, ...textStarts, textEnd]);
 	const topLevel = [
 		start,
 		stringsAndComments,
@@ -4686,7 +4713,9 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		padUntil,
 		markResumes,
 		gather,
-		finishTokens,
+		placePoints,
+		...fast.lookups,
+		addSpares,
 		replace('memory', [[gathered, [startIdle, pendingNewline, ...machine.initial()]]]),
 		checkProblems,
 		...declareFrom(0),
@@ -4697,7 +4726,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		// each pass needs a lookup of its own, because a lookup only runs once however often it is listed
 		...RUN_PASSES.flatMap(([passes, ticks]) => range(passes).flatMap(() => [{ ...commit }, { ...run(ticks) }])),
 		machine.proc('stop', [{ when: { MODE: running }, call: [raise('steps')] }]),
-		replace('forget machine', [...machine.marks].filter(glyph => !kept.has(glyph)).map(glyph => [glyph, []])),
+		replace('forget machine', [...[...machine.marks].filter(glyph => !kept.has(glyph)).map((glyph): [number, number[]] => [glyph, []]), [fastLine, [line]]]),
 		...range(TEXT_PASSES).map(() => {
 			return { ...fillStrings };
 		}),
@@ -4715,7 +4744,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		characters,
 		variants,
 		drawings,
-		outOfFuel: [boot, gathered, startIdle, startCopying, startDone],
+		outOfFuel: [boot, gathered, ...fast.starts, startIdle, startCopying, startDone],
 		returns: widthsOf(returns),
 		tabs: new Map(tabs.map((glyph, index) => [glyph, tabWidths[index]!])),
 		newlines: widthsOf(newlines).set(wrap, PAGE_WIDTH),
