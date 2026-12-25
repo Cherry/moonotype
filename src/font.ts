@@ -160,14 +160,21 @@ export function drawText(text: string, letter: (char: string) => { glyph: number
 }
 
 /** A closed shape for a character that the source font does not have. The points of a round one pull on its edge, and are not on it. */
-export function drawShape(advance: number, points: [x: number, y: number][], isRound = false): Outline {
+export type Contour = [x: number, y: number][];
+
+export function drawShape(advance: number, contours: Contour[], isRound = false): Outline {
+	const points = contours.flat();
 	const [xs, ys] = [points.map(([x]) => x), points.map(([, y]) => y)] as const;
-	const glyf = new Bytes().i16(1).i16(Math.min(...xs))
+	const glyf = new Bytes().i16(contours.length).i16(Math.min(...xs))
 		.i16(Math.min(...ys))
 		.i16(Math.max(...xs))
-		.i16(Math.max(...ys))
-		.u16(points.length - 1)
-		.u16(0)
+		.i16(Math.max(...ys));
+	let last = -1;
+	for (const contour of contours) {
+		last += contour.length;
+		glyf.u16(last);
+	}
+	glyf.u16(0)
 		.append(new Uint8Array(points.length).fill(isRound ? 0 : 1));
 	for (const coordinates of [xs, ys]) {
 		for (const [index, value] of coordinates.entries()) {

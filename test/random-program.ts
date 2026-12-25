@@ -142,7 +142,8 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 			return { text: pick([...names, ...loopNames]), max: VARIABLE_MAX };
 		}
 		const max = pick([3, 10, 100, 1000]);
-		return { text: String(below(max)), max };
+		// the font has shortcuts for powers of ten
+		return { text: String(chance(0.2) ? max : below(max)), max };
 	}
 
 	function number(depth: number): Expression {
@@ -312,7 +313,22 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		])();
 	}
 
+	/** Changes a variable by a little, or makes it smaller, because the font does that without fetching it first. */
+	function shortStatement(): string {
+		const [first, second] = [pick(names), pick(names)];
+		return pick([
+			`${first} = ${first} ${pick(['+', '-'])} ${below(12)}`,
+			`${first} = ${first} ${pick(['//', '%'])} ${1 + below(12)}`,
+			`${first} = ${first} % ${VARIABLE_MAX} - ${second} % ${VARIABLE_MAX}`,
+			`if ${first} % 2 == 0 then ${first} = ${first} // 2 else ${first} = 3 * ${first} + 1 ${first} = ${first} % ${VARIABLE_MAX} end`,
+			`if ${first} ${pick(['<', '>', '==', '~='])} ${second} then ${first} = ${second} end`,
+		]);
+	}
+
 	function statement(depth: number, isInLoop: boolean): string {
+		if (chance(0.15)) {
+			return shortStatement();
+		}
 		if (hasStrings && chance(0.3)) {
 			return stringStatement();
 		}
@@ -364,6 +380,11 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 
 	/** A function of `p` and `q`, and whether it returns something. */
 	function functionDefinition(): { text: string; hasValue: boolean; } {
+		if (chance(0.2)) {
+			// the font turns these into loops
+			const last = pick(['p + f(p - 1)', 'f(p - 1) + p', 'p * f(p - 1)', 'f(p - 1)']);
+			return { text: `local function f(p) if p < 1 then return ${below(9)}${pick(['', ', 2'])} end return ${last} end`, hasValue: true };
+		}
 		names = ['p', 'q'];
 		const returned = (): string => `return ${bounded()}${hasStrings ? `, ${bounded()}` : ''}`;
 		const kinds = [
