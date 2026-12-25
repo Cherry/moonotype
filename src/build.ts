@@ -6,6 +6,7 @@ import {
 	SourceFont,
 	TEXT_COLOR,
 	buildColor,
+	drawShape,
 	drawText,
 	readWoff,
 	reference,
@@ -28,8 +29,23 @@ const root = path.resolve(import.meta.dirname, '..');
 const sourceFile = path.join(root, 'node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff');
 
 const COLORS: Partial<Record<Variant, number>> = { double: 0, single: 0, comment: 1, block: 1, output: 2, error: 3, keyword: 4 };
-const LIGHT: Rgb[] = [[0x0A, 0x72, 0x3C], [0x7A, 0x7F, 0x8C], [0x1D, 0x4E, 0xD8], [0xC0, 0x26, 0x26], [0x7A, 0x36, 0xB1]];
-const DARK: Rgb[] = [[0x8F, 0xD6, 0x94], [0x7D, 0x85, 0x99], [0xF2, 0xD4, 0x7C], [0xFF, 0x8A, 0x80], [0xC9, 0xA6, 0xF5]];
+const LIGHT: Rgb[] = [[0x0A, 0x72, 0x3C], [0x7A, 0x7F, 0x8C], [0x1D, 0x4E, 0xD8], [0xC0, 0x26, 0x26], [0x7A, 0x36, 0xB1], [0x1B, 0x8A, 0x3E]];
+const DARK: Rgb[] = [[0x8F, 0xD6, 0x94], [0x7D, 0x85, 0x99], [0xF2, 0xD4, 0x7C], [0xFF, 0x8A, 0x80], [0xC9, 0xA6, 0xF5], [0x8F, 0xD6, 0x94]];
+
+/** The middle of a capital letter, which shapes are centered on, and half the size of a square. */
+const [MIDDLE_X, MIDDLE_Y, HALF] = [300, 365, 270];
+const pointsAround = (count: number, radius: number, firstAngle: number): [x: number, y: number][] => Array.from({ length: count }, (_, index) => {
+	const angle = firstAngle - (2 * Math.PI * index / count);
+	return [Math.round(MIDDLE_X + (radius * Math.cos(angle))), Math.round(MIDDLE_Y + (radius * Math.sin(angle)))];
+});
+/** Characters that the source font does not have. */
+const SHAPES: Record<string, { points: [x: number, y: number][]; isRound?: boolean; }> = {
+	'■': { points: pointsAround(4, HALF * Math.SQRT2, Math.PI / 4) },
+	'◆': { points: pointsAround(4, 300, Math.PI / 2) },
+	'●': { points: pointsAround(8, HALF / Math.cos(Math.PI / 8), Math.PI / 8), isRound: true },
+};
+/** Shapes are for drawing with, so they are printed in colours of their own. */
+const SHAPE_COLORS: Record<string, number> = { '·': 1, '■': 5, '◆': 5, '●': 3 };
 
 /** Keeping lookups up to this rarity separate covers most calls. Raising it makes programs faster, but leaves less room for new lookups. */
 const COMMON_RARITY = 3;
@@ -44,7 +60,10 @@ export interface MoonotypeFont {
 
 export function buildFont(): MoonotypeFont {
 	const source = new SourceFont(readWoff(fs.readFileSync(sourceFile)));
-	const outlines = source.outlines(CHARACTERS);
+	const outlines = source.outlines(CHARACTERS.map(char => (char in SHAPES ? ' ' : char)));
+	for (const [char, { points, isRound }] of Object.entries(SHAPES)) {
+		outlines[CHARACTERS.indexOf(char) + 1] = drawShape(outlines[1]!.advance, points, isRound);
+	}
 	const characters = new Map(CHARACTERS.map((char, index) => [char, index + 1]));
 	const lua = buildLua(outlines.length, characters);
 	const { names, marks } = lua.machine;
@@ -70,7 +89,10 @@ export function buildFont(): MoonotypeFont {
 			const original = characters.get(char)!;
 			outlines[glyph] = reference(original, outlines[original]!);
 			const isOpenQuote = variant === 'identifier' && /["']/.test(char);
-			const color = isOpenQuote ? COLORS.double : COLORS[variant];
+			let color = isOpenQuote ? COLORS.double : COLORS[variant];
+			if (variant === 'output') {
+				color = SHAPE_COLORS[char] ?? color;
+			}
 			if (color !== undefined && !' ()'.includes(char)) {
 				colored.set(glyph, [{ layer: original, color }]);
 			}
@@ -109,6 +131,10 @@ export function buildFont(): MoonotypeFont {
 	for (const [glyph, count] of lua.newlines) {
 		advances.set(glyph, -count * width);
 		exits.set(glyph, [-count * width, -lineHeight]);
+	}
+	for (const [glyph, count] of lua.tabs) {
+		outlines[glyph] = { ...outlines[glyph]!, advance: count * width };
+		exits.set(glyph, [count * width, 0]);
 	}
 	for (const [glyph, count] of lua.returns) {
 		advances.set(glyph, -count * width);

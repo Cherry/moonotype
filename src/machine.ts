@@ -26,7 +26,7 @@ export interface ProcRule {
 	find?: GlyphSet;
 	/** New cell values. */
 	set?: Record<string, string>;
-	/** Lookups to run at a matched cell, or at `find`. These may insert and delete glyphs. */
+	/** Lookups to run at a matched cell, or at `find` under the name FOUND. These may insert and delete glyphs. */
 	at?: Record<string, Lookup>;
 	/** Procedures to run afterwards, in order. */
 	call?: Lookup[];
@@ -40,6 +40,15 @@ const MAX_DIRECT_VALUES = 64;
 const OPCODES = MAX_DIRECT_VALUES;
 /** With more rules than this, HarfBuzz looks for two glyphs before trying any of them, even if every rule needs only one. */
 const MAX_SLOW_RULES = 4;
+
+interface Grid {
+	/** How many rows there are, and how many values are in each. */
+	size: number;
+	/** What the cell is after the first step. */
+	rows: GlyphSet;
+	toRow: (row: number) => Lookup;
+	toColumn: (column: number) => Lookup;
+}
 
 export class Machine {
 	private readonly cells = new Map<string, Cell>();
@@ -67,7 +76,7 @@ export class Machine {
 
 	/** The lookups that set a cell to a value when they run at the cell. */
 	private change(name: string, value: string): Lookup[] {
-		const { values, glyphs } = this.cell(name);
+		const { values } = this.cell(name);
 		const index = values.indexOf(value);
 		if (index === -1) {
 			throw new Error(`${name} cannot be set to ${value}`);
@@ -75,23 +84,8 @@ export class Machine {
 		if (values.length <= MAX_DIRECT_VALUES) {
 			return [this.setter(index)];
 		}
-		// one lookup picks the row and the next picks the column, so it takes far fewer of them than there are values
-		const size = Math.ceil(Math.sqrt(values.length));
-		const rows = this.rows.get(name) ?? Array.from({ length: size }, (_, row) => this.mark(`${name} row ${row}`));
-		this.rows.set(name, rows);
-		const place = (key: string, entries: () => [number, number[]][]): Lookup => {
-			const lookup = this.placers.get(key) ?? { name: key, replace: new Map(entries()) };
-			this.placers.set(key, lookup);
-			return lookup;
-		};
-		const row = Math.floor(index / size);
-		const column = index % size;
-		return [
-			place(`${name} row ${row}`, () => glyphs.map(glyph => [glyph, [rows[row]!]])),
-			place(`${name} column ${column}`, () => rows
-				.map((glyph, at): [number, number[]] => [glyph, [glyphs[(at * size) + column]!]])
-				.filter(([, [target]]) => target !== undefined)),
-		];
+		const { size, toRow, toColumn } = this.grid(name);
+		return [toRow(Math.floor(index / size)), toColumn(index % size)];
 	}
 
 	private compile(rule: ProcRule, visible: Cell[]): Rule {
@@ -127,6 +121,30 @@ export class Machine {
 	private stopAfter(last: Cell): GlyphSet {
 		const later = this.cells.values().filter(cell => cell.order > last.order && this.isAlwaysThere(cell.name)).toArray();
 		return later.toSorted((first, second) => first.order - second.order)[0]?.glyphs ?? [];
+	}
+
+	/**
+	 * How to set a cell with many values. One lookup picks the row and the next picks the column, so it takes far fewer of
+	 * them than there are values.
+	 */
+	grid(name: string): Grid {
+		const { values, glyphs } = this.cell(name);
+		const size = Math.ceil(Math.sqrt(values.length));
+		const rows = this.rows.get(name) ?? Array.from({ length: size }, (_, row) => this.mark(`${name} row ${row}`));
+		this.rows.set(name, rows);
+		const place = (key: string, entries: () => [number, number[]][]): Lookup => {
+			const lookup = this.placers.get(key) ?? { name: key, replace: new Map(entries()) };
+			this.placers.set(key, lookup);
+			return lookup;
+		};
+		return {
+			size,
+			rows,
+			toRow: row => place(`${name} row ${row}`, () => glyphs.map(glyph => [glyph, [rows[row]!]])),
+			toColumn: column => place(`${name} column ${column}`, () => rows
+				.map((glyph, at): [number, number[]] => [glyph, [glyphs[(at * size) + column]!]])
+				.filter(([, [target]]) => target !== undefined)),
+		};
 	}
 
 	/** Adds a visible glyph. */

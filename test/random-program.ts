@@ -15,6 +15,12 @@ interface Expression {
 const ALL_NAMES = ['a', 'b', 'n1', 'sum', 'x_y'];
 const LOOP_NAMES = ['i', 'j', 'k'];
 const ARRAY_NAMES = ['t', 'u'];
+const STRING_NAMES = ['s', 'r'];
+const WORDS = ['moon', 'a', '', 'b', 'ab', '-1', '10', 'x y', 'B', 'moo'];
+/** The font has room for 30 strings in a program, and some of those are used elsewhere. */
+const WORDS_MAX = 18;
+/** Strings only grow while they are shorter than this, so that loops do not run out of fuel. */
+const LENGTH_MAX = 12;
 /** Two arrays that start with 3 items can both grow to this without running out of room. */
 const ITEMS_MAX = 6;
 /** The recursion this allows is well inside what the font can do. */
@@ -35,18 +41,18 @@ function seeded(seed: number): Random {
 
 /**
  * With `hasFunction` it defines and calls `f`, and has fewer variables, because names in the function must not be used
- * outside it: the font does not give them a scope of their own. `hasArrays` leaves out variables too, to stay under the
- * limit on names.
+ * outside it: the font does not give them a scope of their own. `hasArrays` and `hasStrings` leave out variables too, to
+ * stay under the limit on names. `hasStrings` also uses the library, and lets `f` return two values.
  */
-export function randomProgram(seed: number, { hasFunction = false, hasArrays = false } = {}): string {
+export function randomProgram(seed: number, { hasFunction = false, hasArrays = false, hasStrings = false } = {}): string {
 	const random = seeded(seed);
 	const below = (count: number): number => Math.floor(random() * count);
 	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
 	const chance = (odds: number): boolean => random() < odds;
-	const repeat = (count: number, make: () => string): string[] => Array.from({ length: count }, make);
+	const repeat = <T>(count: number, make: () => T): T[] => Array.from({ length: count }, make);
 	const loopNames: string[] = [];
 	let variables = ALL_NAMES;
-	if (hasArrays) {
+	if (hasArrays || hasStrings) {
 		variables = ALL_NAMES.slice(0, 2);
 	} else if (hasFunction) {
 		variables = ALL_NAMES.slice(0, 3);
@@ -56,8 +62,54 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		arrays = hasFunction ? ARRAY_NAMES.slice(0, 1) : ARRAY_NAMES;
 	}
 	let names = variables;
-	/** The font cannot call functions everywhere, and one that prints cannot be used as a value. */
+	/** A function that prints cannot be used as a value. */
 	let canCall = false;
+	let words = 0;
+
+	/** A string that can go anywhere, also next to `..`. */
+	function textAtom(): string {
+		const roll = random();
+		if (roll < 0.45 && words < WORDS_MAX) {
+			words++;
+			return `"${pick(WORDS)}"`;
+		}
+		if (roll < 0.8) {
+			return pick(STRING_NAMES);
+		}
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- strings are made of numbers, which can be lengths
+		const value = pick([() => number(1).text, () => `${number(0).text} < 9`, () => 'nil', () => pick(STRING_NAMES)])();
+		return `${pick(['tostring', 'type'])}(${value})`;
+	}
+
+	function text(): string {
+		if (chance(0.5)) {
+			return textAtom();
+		}
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- numbers can be joined too
+		const parts = [textAtom(), chance(0.4) ? atom().text : textAtom(), ...(chance(0.3) ? [textAtom()] : [])];
+		return `(${parts.join(' .. ')})`;
+	}
+
+	/** A number from a string or from a function of the library. */
+	function libraryNumber(): Expression {
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- arguments can be numbers of any kind
+		const values = repeat(1 + below(3), () => number(0));
+		const largest = Math.max(...values.map(({ max }) => max));
+		return pick([
+			() => {
+				return { text: `#${text()}`, max: VARIABLE_MAX };
+			},
+			() => {
+				return { text: `math.abs(${values[0]!.text})`, max: values[0]!.max };
+			},
+			() => {
+				return { text: `((${text()}):byte(${below(LENGTH_MAX + 1)}) or 0)`, max: VARIABLE_MAX };
+			},
+			() => {
+				return { text: `math.${pick(['max', 'min'])}(${values.map(value => value.text).join(', ')})`, max: Math.max(largest, VARIABLE_MAX) };
+			},
+		])();
+	}
 
 	function call(): string {
 		const first = chance(0.5) ? String(below(FIRST_ARGUMENT_MAX)) : `${pick(names)} % ${FIRST_ARGUMENT_MAX}`;
@@ -77,6 +129,9 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 	}
 
 	function atom(): Expression {
+		if (hasStrings && chance(0.2)) {
+			return libraryNumber();
+		}
 		if (hasArrays && chance(0.4)) {
 			return { text: chance(0.25) ? `#${pick(arrays)}` : item(0), max: VARIABLE_MAX };
 		}
@@ -116,6 +171,9 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 	}
 
 	function condition(depth: number): string {
+		if (hasStrings && chance(0.35)) {
+			return `${text()} ${pick(['<', '>', '<=', '>=', '==', '~='])} ${text()}`;
+		}
 		const roll = random();
 		if (depth > 0 && roll < 0.3) {
 			return `${condition(depth - 1)} ${pick(['and', 'or'])} ${condition(depth - 1)}`;
@@ -136,6 +194,9 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 	}
 
 	function printed(): string {
+		if (hasStrings && chance(0.4)) {
+			return text();
+		}
 		const roll = random();
 		if (roll < 0.6) {
 			return number(2).text;
@@ -216,28 +277,20 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		}
 		const array = pick(arrays);
 		if (chance(0.35)) {
-			const couldCall = canCall;
-			canCall = false;
-			const text = shortIndexStatement(array);
-			canCall = couldCall;
-			return text;
+			return shortIndexStatement(array);
 		}
 		const roll = random();
 		if (roll < 0.35) {
 			return `${item(1)} = ${bounded()}`;
 		}
 		if (roll < 0.55) {
-			return `if #${array} < ${ITEMS_MAX} then ${chance(0.5) ? `table.insert(${array}, ${bounded()})` : `${array}[#${array} + 1] = ${bounded()}`} end`;
+			return `if #${array} < ${ITEMS_MAX} then ${chance(0.5) ? `table.insert(${array}, (${bounded()}))` : `${array}[#${array} + 1] = ${bounded()}`} end`;
 		}
 		if (roll < 0.7) {
-			return `if #${array} > 1 then ${array}[#${array}] = nil end`;
+			return `if #${array} > 1 then ${hasStrings ? `print(table.remove(${array}))` : `${array}[#${array}] = nil`} end`;
 		}
 		if (roll < 0.85) {
-			const couldCall = canCall;
-			canCall = false;
-			const text = `${item(1)}, ${item(0)} = ${chance(0.5) ? item(0) : bounded()}, ${item(1)}`;
-			canCall = couldCall;
-			return text;
+			return `${item(1)}, ${item(0)} = ${chance(0.5) ? item(0) : bounded()}, ${item(1)}`;
 		}
 		if (roll < 0.9 && !isInLoop) {
 			return `${array} = {${repeat(1 + below(3), bounded).join(', ')}}`;
@@ -248,7 +301,24 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		return `print(${pick(arrays)} == ${pick(arrays)}, ${array}[#${array} + 1], #{${bounded()}, 2} + 1)`;
 	}
 
+	function stringStatement(): string {
+		const name = pick(STRING_NAMES);
+		return pick([
+			() => `${name} = ${text()}${chance(0.3) ? ` if #${name} > ${2 * LENGTH_MAX} then ${name} = "" end` : ''}`,
+			() => `if #${name} < ${LENGTH_MAX} then ${name} = ${name} .. ${textAtom()} end`,
+			() => `if #${name} < ${LENGTH_MAX} then ${name} = ${textAtom()} .. ${name} end`,
+			() => `s, r = r, ${text()}`,
+			() => `print(${pick(['s, r', 's == r, s < r', '#s, r', 's .. r', 's .. "!", r'])})`,
+		])();
+	}
+
 	function statement(depth: number, isInLoop: boolean): string {
+		if (hasStrings && chance(0.3)) {
+			return stringStatement();
+		}
+		if (hasStrings && canCall && chance(0.15)) {
+			return `${pick(['a, b', 'b, a', 'a'])} = ${call()}`;
+		}
 		if (hasArrays && chance(0.35)) {
 			return arrayStatement(depth, isInLoop);
 		}
@@ -277,11 +347,7 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		if (roll < 0.6) {
 			const [first, second] = [pick(names), pick(names)];
 			if (first !== second) {
-				const couldCall = canCall;
-				canCall = false;
-				const text = `${first}, ${second} = ${bounded()}, ${bounded()}`;
-				canCall = couldCall;
-				return text;
+				return `${first}, ${second} = ${bounded()}, ${bounded()}`;
 			}
 		}
 		if (roll < 0.75) {
@@ -290,13 +356,16 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 		if (roll < 0.78) {
 			return pick(['print "s"', '--[[ print(1) ]]', 'print(--[[ x ]] 2)']);
 		}
+		if (hasStrings && chance(0.25)) {
+			return `io.write(${text()}, ${number(1).text}${pick(['', ' .. " "'])})`;
+		}
 		return `print(${repeat(1 + below(3), printed).join(', ')})`;
 	}
 
 	/** A function of `p` and `q`, and whether it returns something. */
 	function functionDefinition(): { text: string; hasValue: boolean; } {
 		names = ['p', 'q'];
-		const returned = (): string => `return ${bounded()}`;
+		const returned = (): string => `return ${bounded()}${hasStrings ? `, ${bounded()}` : ''}`;
 		const kinds = [
 			() => {
 				return { text: returned(), hasValue: true };
@@ -317,34 +386,48 @@ export function randomProgram(seed: number, { hasFunction = false, hasArrays = f
 				return { text: `if p < 1 then return end f(p - 1, ${bounded()}) print(p, ${printed()})`, hasValue: false };
 			},
 		];
-		const { text, hasValue } = pick(kinds)();
+		const { text: body, hasValue } = pick(kinds)();
 		names = variables;
-		return { text: `local function f(p, q) ${text} end`, hasValue };
+		return { text: `local function f(p, q) ${body} end`, hasValue };
 	}
 
 	const declareArrays = arrays.map(name => `local ${name} = {${repeat(3, () => String(below(1000))).join(', ')}}`);
+	const declareStrings = hasStrings ? ['local s, r = "moon", ""'] : [];
+	const printStrings = hasStrings ? ['print(s, r)'] : [];
 	const printArrays = arrays.map((name, index) => (index === 0 ? `for i = 1, #${name} do print(${name}[i]) end` : `for i, v in ipairs(${name}) do print(i, v) end`));
 	if (hasFunction) {
-		const { text, hasValue } = functionDefinition();
+		const { text: definition, hasValue } = functionDefinition();
 		canCall = hasValue;
 		return [
 			...declareArrays,
-			text,
+			...declareStrings,
+			definition,
 			`local ${variables.join(', ')} = ${variables.map(() => String(below(1000))).join(', ')}`,
 			...repeat(2 + below(2), () => (chance(0.3) ? call() : statement(1, false))),
 			// a call right after a value would be read as calling that value
-		].join('; ').concat(...printArrays.map(text => `; ${text}`), `; print(${names.join(', ')})`);
+		].join('; ').concat(...[...printArrays, ...printStrings].map(last => `; ${last}`), `; print(${names.join(', ')})`);
 	}
 	if (hasArrays) {
 		return [
 			`local a, b = ${below(1000)}, ${below(1000)}`,
 			...declareArrays,
+			...declareStrings,
 			...repeat(2 + below(3), () => statement(2, false)),
 			...printArrays,
+			...printStrings,
 			'print(a, b)',
 		].join(' ');
 	}
 
+	if (hasStrings) {
+		return [
+			`local a, b = ${below(1000)}, ${below(1000)}`,
+			...declareStrings,
+			...repeat(2 + below(3), () => statement(2, false)),
+			...printStrings,
+			'print(a, b)',
+		].join(' ');
+	}
 	return [
 		`local a, b, n1 = ${repeat(3, () => String(below(1000))).join(', ')}`,
 		`local sum, x_y = ${repeat(2, () => String(below(20))).join(', ')}`,
