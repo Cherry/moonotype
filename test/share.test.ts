@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { shareSubstitutions } from '../src/share.ts';
+import { combineProcedures, shareSubstitutions } from '../src/share.ts';
 
 import type { Lookup, Rule } from '../src/otl.ts';
 
@@ -78,5 +78,74 @@ describe('sharing substitutions', () => {
 		], [original]) as [Lookup[], Lookup[]];
 		expect(called).toBe(original);
 		expect(original.replace).toEqual(new Map([[FIRST, [ONE]]]));
+	});
+});
+
+describe('combining procedures', () => {
+	const opcodes = [20, 21, 22, 23, 24, 25];
+	const HEAD = opcodes[0]!;
+	const setters = opcodes.map((glyph): Lookup => {
+		return { name: `head to ${glyph}`, replace: new Map(opcodes.map(from => [from, [glyph]])) };
+	});
+	const procedure = (name: string, result: number, filter = [HEAD, FIRST]): Lookup => {
+		return { name, filter, rules: [{ input: [[HEAD], [FIRST]], actions: [[1, replace(name, [[FIRST, [result]]])]] }] };
+	};
+	const fourAlike = (): Lookup[] => [30, 31, 32, 33].map(result => procedure(`to ${result}`, result));
+	const callAtHead = (called: Lookup[]): Lookup => {
+		return { name: 'caller', filter: [HEAD], rules: [{ input: [[HEAD]], actions: called.map(lookup => [0, lookup]) }] };
+	};
+	const combine = (caller: Lookup, called: Lookup[], alsoTopLevel: Lookup[] = []): Lookup[] => {
+		const topLevel = [caller, ...alsoTopLevel];
+		combineProcedures([...new Set([...topLevel, ...called])], topLevel, { glyphs: opcodes, setters, isCommon: ({ name }) => name === 'common' });
+		return caller.rules!.flatMap(rule => rule.actions.map(([, lookup]) => lookup));
+	};
+
+	it('calls one lookup for all of them, with HEAD set to a different glyph for each', () => {
+		const called = fourAlike();
+		const after = combine(callAtHead(called), called);
+		const combined = after[1]!;
+		expect(after).toEqual([setters[1], combined, setters[2], combined, setters[3], combined, setters[4], combined]);
+		// each one only runs for its own glyph, and turns that back into HEAD before it does anything else
+		for (const [index, { rules }] of called.entries()) {
+			const own = combined.rules!.find(({ input }) => input.length > 1 && input[0]!.includes(opcodes[index + 1]!))!;
+			expect(own.input[0]).toEqual([opcodes[index + 1]]);
+			expect(own.actions).toEqual([[0, setters[0]], ...rules![0]!.actions]);
+		}
+	});
+
+	it('turns HEAD back when none of the rules match', () => {
+		const called = fourAlike();
+		const combined = combine(callAtHead(called), called)[1]!;
+		expect(combined.rules!.at(-1)).toEqual({ input: [opcodes.slice(1, 5)], actions: [[0, setters[0]]] });
+	});
+
+	it('uses another lookup when there are more than there are glyphs for', () => {
+		const called = [...fourAlike(), ...fourAlike(), ...fourAlike()];
+		const after = combine(callAtHead(called), called);
+		// five fit in each, and the two that are left are not worth combining
+		const uses = Map.groupBy(after.filter(({ rules }) => rules), lookup => lookup).values().map(({ length }) => length);
+		expect(uses.toArray()).toEqual([5, 5, 1, 1]);
+		expect(after.slice(-2)).toEqual(called.slice(-2));
+	});
+
+	it.each([
+		['sees other glyphs', (odd: Lookup) => [callAtHead([...fourAlike(), odd]), [HEAD, FIRST, SECOND], []] as const],
+		['is called at another glyph', (odd: Lookup) => {
+			const caller = callAtHead([...fourAlike(), odd]);
+			caller.rules!.push({ input: [[HEAD], [FIRST]], actions: [[1, odd]] });
+			return [caller, [HEAD, FIRST], []] as const;
+		}],
+		['is common', (odd: Lookup) => {
+			odd.name = 'common';
+			return [callAtHead([...fourAlike(), odd]), [HEAD, FIRST], []] as const;
+		}],
+		['is a top-level lookup', (odd: Lookup) => [callAtHead([...fourAlike(), odd]), [HEAD, FIRST], [odd]] as const],
+	])('leaves one alone that %s', (_, setUp) => {
+		const odd = procedure('odd', 40);
+		const [caller, filter, alsoTopLevel] = setUp(odd);
+		odd.filter = [...filter];
+		const after = combine(caller, caller.rules!.flatMap(rule => rule.actions.map(([, lookup]) => lookup)), [...alsoTopLevel]);
+		expect(after).toContain(odd);
+		expect(after).toContain(setters[4]);
 	});
 });

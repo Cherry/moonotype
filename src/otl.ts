@@ -1,5 +1,7 @@
 /** Serializes the OpenType layout tables (GSUB, GPOS, GDEF) from a small in-memory model of lookups. */
-import { shareSubstitutions } from './share.ts';
+import { combineProcedures, shareSubstitutions } from './share.ts';
+
+import type { Opcodes } from './share.ts';
 
 export type GlyphSet = readonly number[];
 
@@ -21,6 +23,8 @@ export interface Lookup {
 	/** Runs of neighbouring glyphs that turn into one. The longest run wins. */
 	join?: [run: number[], result: number][];
 	rules?: Rule[];
+	/** The same rules in parts, for ones that would be slower if they were packed together. */
+	sections?: Rule[][];
 	/** One-for-one replacements of glyphs that come right before one of `ahead`, made from the end of the line backwards. */
 	backwards?: { replace: Map<number, number>; ahead: GlyphSet; };
 	/** When set, the lookup sees only these mark glyphs and skips everything else. */
@@ -378,8 +382,7 @@ function readAhead(rule: Rule): Rule {
 	return { ...rule, input: rule.input.slice(0, used), ahead: [...rule.input.slice(used), ...(rule.ahead ?? [])] };
 }
 
-function encodeRules(rules: Rule[], indexOf: IndexOf): Encoded {
-	const isChained = rules.some(rule => rule.back?.length || rule.ahead?.length);
+function encodeRules(rules: Rule[], isChained: boolean, indexOf: IndexOf): Uint8Array[] {
 	const single = isChained ? chainSubtable : contextSubtable;
 	const pack = (part: Rule[]): Uint8Array | undefined => {
 		if (part.length === 1) {
@@ -408,7 +411,7 @@ function encodeRules(rules: Rule[], indexOf: IndexOf): Encoded {
 		subtables.push(packed);
 		start += count;
 	}
-	return { type: isChained ? 6 : 5, subtables };
+	return subtables;
 }
 
 interface FeatureLookups {
@@ -490,7 +493,8 @@ function lookupFlag({ filter, seesText }: Lookup): number {
 }
 
 /** Builds GSUB from the lookups that run in order on every line, plus whatever they call. */
-export function buildGsub(topLevel: Lookup[], feature: string): { gsub: Uint8Array; markSets: GlyphSet[]; stats: LayoutStats; lookupNames: string[]; } {
+export function buildGsub(topLevel: Lookup[], feature: string, opcodes: Opcodes): { gsub: Uint8Array; markSets: GlyphSet[]; stats: LayoutStats; lookupNames: string[]; } {
+	combineProcedures(reachable(topLevel).keys().toArray(), topLevel, opcodes);
 	shareSubstitutions(reachable(topLevel).keys().toArray(), topLevel);
 	const indexes = reachable(topLevel);
 	const indexOf: IndexOf = lookup => indexes.get(lookup)!;
@@ -519,7 +523,10 @@ export function buildGsub(topLevel: Lookup[], feature: string): { gsub: Uint8Arr
 		let shared = encodedRules.get(lookup.rules);
 		if (!shared) {
 			// a lookup without a filter is part of the lexer, where the end of a match decides what is lexed next
-			shared = encodeRules(lookup.filter ? lookup.rules.map(rule => readAhead(rule)) : lookup.rules, indexOf);
+			const sections = (lookup.sections ?? [lookup.rules]).map(rules => (lookup.filter ? rules.map(rule => readAhead(rule)) : rules));
+			// a lookup can only have one type of subtable
+			const isChained = sections.flat().some(rule => rule.back?.length || rule.ahead?.length);
+			shared = { type: isChained ? 6 : 5, subtables: sections.flatMap(rules => encodeRules(rules, isChained, indexOf)) };
 			encodedRules.set(lookup.rules, shared);
 		}
 		return shared;

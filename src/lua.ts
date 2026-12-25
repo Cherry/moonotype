@@ -154,12 +154,13 @@ const UNSUPPORTED_WORDS = ['goto'];
 const SYMBOLS = ['==', '~=', '<=', '>=', '//', '..', '<', '>', '=', '+', '-', '*', '%', '(', ')', ',', ';', '{', '}', '[', ']', '#'];
 const ALPHANUMERIC = CHARACTERS.filter(char => /\w/.test(char));
 
-/**
- * Puts names with low numbers first: most programs have few variables, small literals and shallow blocks. HarfBuzz tries
- * the rules of a lookup one by one, so in a long list the common ones should come early.
- */
+/** Names with high numbers are rare: most programs have few variables, small literals and shallow blocks. */
+export function rarity(name: string): number {
+	return (name.match(/\d+/g) ?? []).reduce((product, digits) => product * (Number(digits) + 1), 1);
+}
+
+/** HarfBuzz tries the rules of a lookup one by one, so in a long list the common ones should come early. */
 function commonFirst(names: string[]): string[] {
-	const rarity = (name: string): number => (name.match(/\d+/g) ?? []).reduce((product, digits) => product * (Number(digits) + 1), 1);
 	return names.toSorted((first, second) => rarity(first) - rarity(second));
 }
 

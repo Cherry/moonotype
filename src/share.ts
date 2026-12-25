@@ -1,14 +1,32 @@
 /**
- * Combines small substitutions into shared lookups.
+ * Combines lookups, because every one of them needs a header, and all of those have to fit in 64 KiB.
  *
- * Every lookup needs a header, and all of them have to fit in 64 KiB. A substitution does nothing to glyphs it does not
- * list, so ones that list different glyphs can be one lookup, unless something calls one of them at a glyph that it is
- * meant to leave alone.
+ * Substitutions do nothing to glyphs they do not list, so ones that list different glyphs can be one lookup, unless
+ * something calls one of them at a glyph that it is meant to leave alone.
+ *
+ * Procedures that see the same glyphs can be one lookup too, if HEAD says which of them to run. Whatever calls one turns
+ * HEAD into the glyph for it first, and the procedure starts by turning that back.
  */
-import type { GlyphSet, Lookup, Substitution } from './otl.ts';
+import type {
+	GlyphSet,
+	Lookup,
+	Rule,
+	Substitution,
+} from './otl.ts';
 
 /** More than this could overflow the 16-bit offsets inside a subtable. */
 const MAX_REPLACEMENTS = 5000;
+/** Calling a combined procedure takes two more steps, so it has to save more than a lookup or two. */
+const MIN_PROCEDURES = 4;
+
+export interface Opcodes {
+	/** HEAD, and what it turns into for each procedure in a lookup. */
+	glyphs: readonly number[];
+	/** The lookups that turn HEAD into each of those, and back. */
+	setters: readonly Lookup[];
+	/** Whether programs call this so often that the extra steps would slow them down. */
+	isCommon: (lookup: Lookup) => boolean;
+}
 
 /** What a substitution does to a position that can hold any of a set of glyphs. */
 interface Effect {
@@ -127,5 +145,53 @@ export function shareSubstitutions(lookups: Lookup[], topLevel: Lookup[]): void 
 
 	for (const rule of new Set(lookups.flatMap(lookup => lookup.rules ?? []))) {
 		rule.actions = rule.actions.map(([position, lookup]) => [position, sharedBy.get(lookup) ?? lookup]);
+	}
+}
+
+/** Changes the rules of these lookups to call combined procedures. */
+export function combineProcedures(lookups: Lookup[], topLevel: Lookup[], { glyphs, setters, isCommon }: Opcodes): void {
+	const head = glyphs[0]!;
+	const isAtHead = (rule: Rule, position = 0): boolean => position === 0 && rule.input[0]!.length === 1 && rule.input[0]![0] === head;
+	const rules = new Set(lookups.flatMap(lookup => lookup.rules ?? []));
+	const excluded = new Set(topLevel);
+	for (const rule of rules) {
+		for (const [position, lookup] of rule.actions) {
+			if (!isAtHead(rule, position)) {
+				excluded.add(lookup);
+			}
+		}
+	}
+	const procedures = lookups.filter(({ filter, rules: own }) => filter && own?.every(rule => isAtHead(rule) && !rule.back?.length))
+		.filter(lookup => !excluded.has(lookup) && !isCommon(lookup));
+
+	const combinedBy = new Map<Lookup, { combined: Lookup; opcode: number; }>();
+	const combinedLookups = new Map<Lookup, Lookup[]>();
+	const alike = Map.groupBy(procedures, ({ filter, seesText }) => [Boolean(seesText), ...new Set(filter!.toSorted((first, second) => first - second))].join(','));
+	for (const group of alike.values()) {
+		// the first opcode is HEAD itself
+		for (let start = 0; group.length - start >= MIN_PROCEDURES; start += glyphs.length - 1) {
+			const members = group.slice(start, start + glyphs.length - 1);
+			const { name, filter, seesText } = members[0]!;
+			const combined: Lookup = { name: `${name} and others`, filter: [...filter!.filter(glyph => glyph !== head), ...glyphs.slice(1, members.length + 1)], seesText };
+			combinedLookups.set(combined, members);
+			for (const [index, member] of members.entries()) {
+				combinedBy.set(member, { combined, opcode: index + 1 });
+			}
+		}
+	}
+
+	for (const rule of rules) {
+		rule.actions = rule.actions.flatMap(([position, lookup]): Rule['actions'] => {
+			const target = combinedBy.get(lookup);
+			return target ? [[position, setters[target.opcode]!], [position, target.combined]] : [[position, lookup]];
+		});
+	}
+	for (const [combined, members] of combinedLookups) {
+		combined.sections = members.map((member, index) => member.rules!.map((rule): Rule => {
+			return { ...rule, input: [[glyphs[index + 1]!], ...rule.input.slice(1)], actions: [[0, setters[0]!], ...rule.actions] };
+		}));
+		// HEAD has to turn back even if there is nothing to do
+		combined.sections.push([{ input: [glyphs.slice(1, members.length + 1)], actions: [[0, setters[0]!]] }]);
+		combined.rules = combined.sections.flat();
 	}
 }

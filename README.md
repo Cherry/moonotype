@@ -89,8 +89,9 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 2. The tokens move to the start of the line, away from the text, and common sequences are joined: `print(i)` becomes one token, and so does `+ 1`.
 3. An invisible glyph in front of them expands into memory: one glyph per cell, where the glyph is the value. `A.3=7` is a different glyph from `A.3=8`.
 4. A contextual lookup matches the cells it needs, replaces them, and calls other lookups. Mark filtering lets each one see only its own cells, however far apart they are. That makes it a procedure.
-5. The program counter is an invisible glyph that sits among the tokens and moves along them.
-6. When the program ends, printed strings are filled in from the text, and one last lookup deletes the invisible glyphs and swaps the printed ones for visible ones. Newlines are glyphs with a cursive attachment that hangs the rest of the text one line lower.
+5. Less common procedures that see the same cells share a lookup, because a font can only have so many. The glyph at the start of memory changes to say which of them to run.
+6. The program counter is an invisible glyph that sits among the tokens and moves along them.
+7. When the program ends, printed strings are filled in from the text, and one last lookup deletes the invisible glyphs and swaps the printed ones for visible ones. Newlines are glyphs with a cursive attachment that hangs the rest of the text one line lower.
 
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division.
 
@@ -103,7 +104,7 @@ HarfBuzz also tries the rules of a lookup one by one, which takes time but no fu
 | `src/lua.ts` | the interpreter: lexer, arithmetic, statements, printing |
 | `src/machine.ts` | cells and procedures, on top of lookups |
 | `src/otl.ts` | writes the GSUB, GPOS and GDEF tables |
-| `src/share.ts` | combines small lookups, because there is only room for about 5,000 |
+| `src/share.ts` | combines lookups, because there is only room for about 5,000 |
 | `src/font.ts` | reads the source font, writes the new one |
 | `src/build.ts` | puts the font together |
 | `src/shape.ts` | runs programs with HarfBuzz, for tests and scripts |
