@@ -32,10 +32,8 @@ export interface Opcodes {
 interface Effect {
 	/** The glyphs it leaves alone. */
 	untouched: GlyphSet;
-	/** What the position can hold afterwards, unless the glyph can be deleted. */
-	after?: GlyphSet;
-	/** Whether later positions can end up at other glyphs. */
-	isShifting: boolean;
+	/** What takes the place of the glyph, if that is always as many glyphs. Later positions can end up at any glyph if not. */
+	after?: GlyphSet[];
 }
 
 interface Shared {
@@ -48,12 +46,10 @@ interface Shared {
 
 function effectOf(replace: Substitution, glyphs: GlyphSet): Effect {
 	const results = glyphs.map(glyph => replace.get(glyph) ?? [glyph]);
-	const effect: Effect = {
-		untouched: glyphs.filter(glyph => !replace.has(glyph)),
-		isShifting: results.some(result => result.length !== 1),
-	};
-	if (results.every(result => result.length > 0)) {
-		effect.after = [...new Set(results.map(([first]) => first!))];
+	const effect: Effect = { untouched: glyphs.filter(glyph => !replace.has(glyph)) };
+	const { length = 0 } = results[0] ?? [];
+	if (length > 0 && results.every(result => result.length === length)) {
+		effect.after = results[0]!.map((_, index) => [...new Set(results.map(result => result[index]!))]);
 	}
 	return effect;
 }
@@ -92,9 +88,10 @@ function findUntouched(lookups: Lookup[]): Map<Lookup, Set<number>> {
 			}
 			const effect = cachedEffect(lookup, lookup.replace, glyphs);
 			untouched.set(lookup, (untouched.get(lookup) ?? new Set()).union(new Set(effect.untouched)));
-			positions[position] = effect.after;
-			if (effect.isShifting) {
-				positions.fill(undefined, position + 1);
+			if (effect.after) {
+				positions.splice(position, 1, ...effect.after);
+			} else {
+				positions.fill(undefined, position);
 			}
 		}
 	}
@@ -187,11 +184,13 @@ export function combineProcedures(lookups: Lookup[], topLevel: Lookup[], { glyph
 		});
 	}
 	for (const [combined, members] of combinedLookups) {
-		combined.sections = members.map((member, index) => member.rules!.map((rule): Rule => {
-			return { ...rule, input: [[glyphs[index + 1]!], ...rule.input.slice(1)], actions: [[0, setters[0]!], ...rule.actions] };
-		}));
-		// HEAD has to turn back even if there is nothing to do
-		combined.sections.push([{ input: [glyphs.slice(1, members.length + 1)], actions: [[0, setters[0]!]] }]);
+		combined.sections = [
+			members.flatMap((member, index) => member.rules!.map((rule): Rule => {
+				return { ...rule, input: [[glyphs[index + 1]!], ...rule.input.slice(1)], actions: [[0, setters[0]!], ...rule.actions] };
+			})),
+			// HEAD has to turn back even if there is nothing to do
+			[{ input: [glyphs.slice(1, members.length + 1)], actions: [[0, setters[0]!]] }],
+		];
 		combined.rules = combined.sections.flat();
 	}
 }

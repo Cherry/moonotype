@@ -59,12 +59,12 @@ describe('sharing substitutions', () => {
 
 	it.each([
 		['another procedure', { name: 'procedure', rules: [{ input: [[FIRST]], actions: [] }] }],
-		['an insertion before it', replace('insert', [[FIRST, [FIRST, THIRD]]])],
+		['an insertion that only some glyphs before it get', replace('insert', [[FIRST, [FIRST, THIRD]]])],
 		['a deletion before it', replace('delete', [[FIRST, []]])],
 	])('leaves one alone that is called after %s, because it could be at any glyph', (_, earlier) => {
 		const original = secondToOther();
 		const [[, called]] = calledAfterSharing([
-			{ input: [[FIRST], [SECOND]], actions: [[0, earlier], [1, original]] },
+			{ input: [[FIRST, THIRD], [SECOND]], actions: [[0, earlier], [1, original]] },
 			{ input: [[FIRST]], actions: [[0, firstToOne()]] },
 		]) as [Lookup[], Lookup[]];
 		expect(called).toBe(original);

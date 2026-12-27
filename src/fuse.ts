@@ -40,7 +40,7 @@ export interface ItemInstruction {
 }
 
 /** Every combination takes up glyphs, of which a font can only have 65,535. */
-const MAX_RARITY = { compare: 48, remainder: 40, inPlace: 120, elsewhere: 24, constant: 100, two: 60, loop: 40, round: 24, items: 12 };
+const MAX_RARITY = { compare: 6, remainder: 6, inPlace: 14, elsewhere: 4, constant: 10, two: 8, loop: 14, round: 4, items: 4 };
 
 const COMPARISONS = ['<', '>', '<=', '>=', '==', '~='];
 const ARITHMETIC = ['+', '-', '*', '//', '%'];
@@ -49,7 +49,6 @@ const needsValue = (op: string): boolean => op !== '+' && op !== '-';
 
 /** Literals with more than two digits, by the tokens they are made of. */
 const ROUND = { int100: ['int10', 'digit0'], int1000: ['int10', 'digit0', 'digit0'], int10000: ['int10', 'digit0', 'digit0', 'digit0'] };
-export const ROUND_NUMBERS = new Set(Object.keys(ROUND));
 
 const joined = ([op, operand]: Step): string => `${op}! ${operand}`;
 const inName = ([op, operand]: Step): string => `${op} ${operand}`;

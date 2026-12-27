@@ -49,8 +49,17 @@ const USE_MARK_FILTERING_SET = 0x00_10;
 const MAX_CLASS_EXPANSION = 8;
 /** With more rules than this in a list, HarfBuzz looks at two glyphs before trying any of them, even if every rule needs only one. */
 export const MAX_SLOW_RULES = 4;
+/** It can skip rules of long lists together if the second glyph is part of the input, but then it moves there and back, which short ones are not worth. */
+const MIN_SKIPPED_RULES = 64;
 /** Leaves some room below what 16-bit offsets can reach. */
 const MAX_SUBTABLE_SIZE = 60000;
+/** Every glyph takes four bytes. */
+const MAX_SINGLE_REPLACEMENTS = MAX_SUBTABLE_SIZE / 4;
+/** Shifting takes a subtable for each distance, so it is only worth it for this many glyphs. */
+const MIN_SHIFTED = 256;
+const MIN_SHIFTED_PER_RANGE = 16;
+/** Subtables with this many sequences each have offsets that are the same, and those take up next to nothing after the first time. */
+const SEQUENCES_PER_SUBTABLE = 256;
 
 export class Bytes {
 	private data = new Uint8Array(256);
@@ -188,6 +197,9 @@ function coverageOfRanges(ranges: Shift['ranges']): Uint8Array {
 	return bytes.done();
 }
 
+/** Lists of classes can be large, but offsets still have to reach past them. */
+const MAX_CLASS_LIST = 20000;
+
 export function classDef(classes: Map<number, number>): Uint8Array {
 	const ranges: [first: number, last: number, value: number][] = [];
 	for (const glyph of sorted(classes.keys())) {
@@ -198,6 +210,17 @@ export function classDef(classes: Map<number, number>): Uint8Array {
 		} else {
 			ranges.push([glyph, glyph, value]);
 		}
+	}
+	const [start, end] = [ranges[0]?.[0] ?? 0, ranges.at(-1)?.[1] ?? 0];
+	const size = end - start + 1;
+	// a list of every glyph is quicker to search than ranges, and packs far better because the classes of numbers repeat
+	if (size < MAX_CLASS_LIST && size < 12 * ranges.length) {
+		const bytes = new Bytes().u16(1).u16(start)
+			.u16(size);
+		for (let glyph = start; glyph <= end; glyph++) {
+			bytes.u16(classes.get(glyph) ?? 0);
+		}
+		return bytes.done();
 	}
 	const bytes = new Bytes().u16(2).u16(ranges.length);
 	for (const [first, last, value] of ranges) {
@@ -216,43 +239,40 @@ function writeActions(bytes: Bytes, rule: Rule, indexOf: IndexOf): void {
 	}
 }
 
-function replacementSubtable(glyphs: number[], map: Substitution, isSingle: boolean): Uint8Array {
+function replacementSubtable(glyphs: number[], map: Substitution): Uint8Array {
 	const table = new Table();
-	table.bytes.u16(isSingle ? 2 : 1);
+	table.bytes.u16(2);
 	table.offset(coverage(glyphs)).bytes.u16(glyphs.length);
 	for (const glyph of glyphs) {
 		const sequence = map.get(glyph)!;
-		if (isSingle) {
-			table.bytes.u16(sequence[0]!);
-		} else {
-			const bytes = new Bytes().u16(sequence.length);
-			for (const item of sequence) {
-				bytes.u16(item);
-			}
-			table.offset(bytes.done());
-		}
+		table.bytes.u16(sequence[0]!);
 	}
 	return table.done();
 }
 
-/** The offsets in a subtable only reach so far, so large substitutions take several. */
-function encodeReplacements(map: Substitution): Encoded {
-	const glyphs = sorted(map.keys());
-	const isSingle = glyphs.every(glyph => map.get(glyph)!.length === 1);
-	const parts: number[][] = [[]];
-	let size = 0;
-	for (const glyph of glyphs) {
-		const { length } = map.get(glyph)!;
-		// every glyph is in the coverage and has an entry, and sequences are apart from that, with a length in front
-		const added = isSingle || length === 0 ? 4 : 6 + (2 * length);
-		if (size + added > MAX_SUBTABLE_SIZE) {
-			parts.push([]);
-			size = 0;
-		}
-		parts.at(-1)!.push(glyph);
-		size += added;
+/** Replaces glyphs with as many glyphs each. The coverage goes last, so that subtables of the same size have the same offsets. */
+function sequenceSubtable(glyphs: number[], map: Substitution): Uint8Array {
+	const { length } = map.get(glyphs[0]!)!;
+	const start = 6 + (2 * glyphs.length);
+	const size = 2 + (2 * length);
+	// deleting is the same for every glyph
+	const count = length === 0 ? 1 : glyphs.length;
+	const bytes = new Bytes().u16(1).u16(start + (count * size))
+		.u16(glyphs.length);
+	for (const index of glyphs.keys()) {
+		bytes.u16(start + (length === 0 ? 0 : index * size));
 	}
-	return { type: isSingle ? 1 : 2, subtables: parts.map(part => replacementSubtable(part, map, isSingle)) };
+	for (const glyph of glyphs.slice(0, count)) {
+		bytes.u16(length);
+		for (const item of map.get(glyph)!) {
+			bytes.u16(item);
+		}
+	}
+	return bytes.append(coverage(glyphs)).done();
+}
+
+function chunks<T>(list: T[], size: number): T[][] {
+	return Array.from({ length: Math.ceil(list.length / size) }, (_, index) => list.slice(index * size, (index + 1) * size));
 }
 
 function shiftSubtable({ by, ranges }: Shift): Uint8Array {
@@ -260,6 +280,40 @@ function shiftSubtable({ by, ranges }: Shift): Uint8Array {
 	table.bytes.u16(1);
 	table.offset(coverageOfRanges(ranges)).bytes.i16(by);
 	return table.done();
+}
+
+/** Glyphs next to each other that move by the same distance take up next to no room, however many there are. */
+function encodeSingles(glyphs: number[], map: Substitution): Uint8Array[] {
+	const runs: Shift[] = [];
+	for (const [by, alike] of Map.groupBy(glyphs, glyph => map.get(glyph)![0]! - glyph)) {
+		const ranges: Shift['ranges'] = [];
+		for (const glyph of alike) {
+			const last = ranges.at(-1);
+			if (last && last[1] === glyph - 1) {
+				last[1] = glyph;
+			} else {
+				ranges.push([glyph, glyph]);
+			}
+		}
+		if (alike.length >= Math.max(MIN_SHIFTED, MIN_SHIFTED_PER_RANGE * ranges.length)) {
+			runs.push({ by, ranges });
+		}
+	}
+	const shifted = new Set(runs.map(({ by }) => by));
+	const others = glyphs.filter(glyph => !shifted.has(map.get(glyph)![0]! - glyph));
+	return [...runs.map(run => shiftSubtable(run)), ...chunks(others, MAX_SINGLE_REPLACEMENTS).map(part => replacementSubtable(part, map))];
+}
+
+function encodeReplacements(map: Substitution): Encoded {
+	const glyphs = sorted(map.keys());
+	if (glyphs.every(glyph => map.get(glyph)!.length === 1)) {
+		return { type: 1, subtables: encodeSingles(glyphs, map) };
+	}
+	const byLength = Map.groupBy(glyphs, glyph => map.get(glyph)!.length);
+	return {
+		type: 2,
+		subtables: byLength.entries().flatMap(([length, alike]) => chunks(alike, length === 0 ? MAX_SINGLE_REPLACEMENTS : SEQUENCES_PER_SUBTABLE).map(part => sequenceSubtable(part, map))).toArray(),
+	};
 }
 
 function joinSubtable(join: NonNullable<Lookup['join']>): Uint8Array {
@@ -370,15 +424,18 @@ function likeliestFirst(entries: Entry[], oddsOf: (id: number) => number): Entry
 function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds): Uint8Array | undefined {
 	const sequenceOf = ({ back = [], input, ahead = [] }: Rule): GlyphSet[] => [...back, ...input, ...ahead];
 	const sets = [...new Set(rules.flatMap(rule => sequenceOf(rule)))];
-	const signatures = new Map<number, number[]>();
+	// which sets a glyph is in, as a number for each combination, because joining lists of them took most of the build
+	const signatures = new Map<number, number>();
+	const combinations = new Map<number, number>();
 	for (const [index, set] of sets.entries()) {
 		for (const glyph of new Set(set)) {
-			const signature = signatures.get(glyph) ?? [];
-			signature.push(index);
+			const key = ((signatures.get(glyph) ?? 0) * sets.length) + index;
+			const signature = combinations.get(key) ?? combinations.size + 1;
+			combinations.set(key, signature);
 			signatures.set(glyph, signature);
 		}
 	}
-	const alike = Map.groupBy(signatures.keys(), glyph => signatures.get(glyph)!.join(',')).values()
+	const alike = Map.groupBy(signatures.keys(), glyph => signatures.get(glyph)!).values()
 		.map((glyphs) => {
 			return { glyphs, odds: Math.max(...glyphs.map(glyph => odds?.(glyph) ?? 0)) };
 		})
@@ -398,12 +455,12 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 
 	const byFirst = new Map<number, Entry[]>();
 	for (const rule of rules) {
-		let combinations: number[][] = [[]];
+		let sequences: number[][] = [[]];
 		for (const set of sequenceOf(rule)) {
-			combinations = combinations.flatMap(prefix => classesOf.get(set)!.map(id => [...prefix, id]));
+			sequences = sequences.flatMap(prefix => classesOf.get(set)!.map(id => [...prefix, id]));
 		}
 		const backLength = rule.back?.length ?? 0;
-		for (const combination of combinations) {
+		for (const combination of sequences) {
 			const first = combination[backLength]!;
 			const entries = byFirst.get(first) ?? [];
 			entries.push({ back: combination.slice(0, backLength), ids: combination.slice(backLength + 1), rule });
@@ -457,8 +514,13 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 			if (odds && ordered.length > MAX_SLOW_RULES && ordered.some(({ back }) => back.length > 0)) {
 				return undefined;
 			}
+			// nor is there a second glyph nearby if no rule needs one, so a few rules should not turn into many
+			const isSpread = ordered.length > MAX_SLOW_RULES && new Set(ordered.map(({ rule }) => rule)).size <= MAX_SLOW_RULES;
+			if (odds && isSpread && ordered.every(({ ids }) => ids.length < 2)) {
+				return undefined;
+			}
 			// it can only skip runs, or the whole list, if the second glyph is part of the input
-			const minInput = odds && ordered.length > MAX_SLOW_RULES ? 1 : 0;
+			const minInput = odds && ordered.length > MIN_SKIPPED_RULES ? 1 : 0;
 			ruleSet.bytes.u16(ordered.length);
 			for (const entry of ordered) {
 				ruleSet.offset(write(entry, minInput));
@@ -699,15 +761,18 @@ export function buildGsub(topLevel: Lookup[], feature: string, opcodes: Opcodes,
 		}
 	}
 	let dataAt = headerBytes + (8 * subtables.length);
-	const extended = extensionOrder.keys().map((id) => {
-		return { id, ...subtables[id]! };
-	}).toArray();
-	for (const { id, type, bytes } of extended) {
-		list.u16(1).u16(type).u32(dataAt - extensionAt(id));
-		dataAt += bytes.length;
+	// any order works, and the font packs a little better with the last ones first
+	const stored = extensionOrder.keys().toArray().toReversed();
+	const dataStarts = new Map<number, number>();
+	for (const id of stored) {
+		dataStarts.set(id, dataAt);
+		dataAt += subtables[id]!.bytes.length;
 	}
-	for (const { bytes } of extended) {
-		list.append(bytes);
+	for (const id of extensionOrder.keys()) {
+		list.u16(1).u16(subtables[id]!.type).u32(dataStarts.get(id)! - extensionAt(id));
+	}
+	for (const id of stored) {
+		list.append(subtables[id]!.bytes);
 	}
 
 	return {
@@ -723,9 +788,13 @@ export function buildGdef(classes: Map<number, number>, markSets: GlyphSet[]): U
 	const header = 14;
 	const sets = new Bytes().u16(1).u16(markSets.length);
 	sets.append(new Uint8Array(4 * markSets.length));
-	for (const [index, set] of markSets.entries()) {
+	// sets that start with the same glyphs pack better next to each other
+	const stored = markSets.map((set, index) => {
+		return { index, bytes: coverage(set) };
+	}).toSorted((first, second) => Buffer.compare(second.bytes, first.bytes));
+	for (const { index, bytes } of stored) {
 		sets.setU32(4 + (4 * index), sets.length);
-		sets.append(coverage(set));
+		sets.append(bytes);
 	}
 	return new Bytes()
 		.u16(1).u16(2)

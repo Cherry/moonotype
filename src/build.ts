@@ -119,6 +119,7 @@ export function buildFont(): MoonotypeFont {
 		}
 	}
 
+	const layers = new Map<string, number>();
 	// Firefox draws a glyph that is its own layer in the wrong palette, so each part gets a glyph for its layer
 	for (const [glyph, drawing] of lua.drawings) {
 		outlines[glyph] = drawText(drawing.map(({ text }) => text).join(''), letter);
@@ -126,10 +127,13 @@ export function buildFont(): MoonotypeFont {
 			continue;
 		}
 		let x = 0;
-		colored.set(glyph, drawing.map(({ text, variant }) => {
-			const outline = drawText(text, letter, x);
-			x = outline.advance;
-			return { layer: addGlyph(`layer ${text}`, outline), color: COLORS[variant!] ?? TEXT_COLOR };
+		colored.set(glyph, drawing.filter(({ text }) => text !== ' ').map(({ text, variant }) => {
+			const color = COLORS[variant!] ?? TEXT_COLOR;
+			const name = `layer ${text} at ${x}`;
+			const layer = (x === 0 ? characters.get(text) : undefined) ?? layers.get(name) ?? addGlyph(name, drawText(text, letter, x));
+			layers.set(name, layer);
+			x = outlines[layer]!.advance;
+			return { layer, color };
 		}));
 	}
 	const lineHeight = source.ascender - source.descender;
@@ -139,11 +143,18 @@ export function buildFont(): MoonotypeFont {
 		colored.set(glyph, [{ layer: message, color: COLORS.error! }]);
 	}
 
+	const oddsByName = new Map<string, number>();
+	const oddsOf = (glyph: number): number => {
+		const name = names[glyph]!.replace(/^[^=]*=/, '');
+		const odds = oddsByName.get(name) ?? 1 / likelihood(name);
+		oddsByName.set(name, odds);
+		return odds;
+	};
 	const { gsub, markSets, stats, lookupNames } = buildGsub(lua.topLevel, 'calt', {
 		glyphs: lua.machine.opcodes,
 		setters: lua.machine.opcodeSetters,
 		isCommon: ({ name }) => rarity(name) <= COMMON_RARITY,
-	}, glyph => 1 / likelihood(names[glyph]!.replace(/^[^=]*=/, '')));
+	}, oddsOf);
 	const width = outlines[1]!.advance;
 	const printed = [...lua.variants.output.values(), ...lua.variants.error.values()];
 	const exits = new Map<number, Exit>(printed.map(glyph => [glyph, [width, 0]]));

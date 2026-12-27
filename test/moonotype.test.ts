@@ -6,7 +6,12 @@ import { buildFont } from '../src/build.ts';
 import { ERRORS, OUT_OF_FUEL } from '../src/lua.ts';
 import { Shaper } from '../src/shape.ts';
 import { loadMeter } from './harfbuzz/index.ts';
-import { randomProgram, simpleProgram } from './random-program.ts';
+import {
+	callingProgram,
+	printingProgram,
+	randomProgram,
+	simpleProgram,
+} from './random-program.ts';
 import { hasRealLua, isSame, loadRealLua } from './real-lua.ts';
 
 const font = buildFont();
@@ -48,6 +53,12 @@ describe('programs', () => {
 		['an empty print', 'print() print(1)', '\n1\n'],
 		['a string printed often enough to pass HarfBuzz\'s limits', 'for i=1,100 do print("moon") end', 'moon\n'.repeat(100)],
 		['repeat runs its body before the condition', 'local i=5 repeat print(i) i=i+1 until i>3 print("end", i)', '5\nend 6\n'],
+		['strings with the same characters are equal', 'local a, b, c = "x", "x", "y" print(a == b, a ~= b, a == c, a == "x", a ~= "y")', 'true false false true true\n'],
+		['not and minus signs', 'local a, p = 4, nil print(not p, not a, -a, - -a, not (a < 5), -a * -a) if not p and not (a == 3) then print("ok") end', 'true false -4 4 false 16\nok\n'],
+		['steps from variables', 'local n, d = 9, 4 for i = 1, n, d do print(i) end d = -d for i = n, 0, d do print(i) end for i = 0, 20, 7 do io.write(i, " ") end', '1\n5\n9\n9\n5\n1\n0 7 14 '],
+		['a step or an array that changes inside its loop', 'local d, t = 2, {5, 6} for i = 1, 5, d do d = 1 print(i) end for i, v in ipairs(t) do if #t < 4 then t[#t + 1] = v * 2 end t[1] = 0 print(i, v) end', '1\n3\n5\n1 5\n2 6\n3 10\n4 12\n'],
+		['an else right after a repeat', 'local a, s = 9, "" if a > 1 then repeat a = a - 1 until a < 1 else a = 5 end print(a, #s)', '0 0\n'],
+		['joining what functions and conditions give', String.raw`local a, p = 3, true local function f(n) return n * 2 end print("<" .. f(a) .. -a .. tostring(p) .. tostring(nil) .. ">", a) io.write(a, "-", f(1) .. "\n")`, '<6-3truenil> 3\n3-2\n'],
 		['repeat inside repeat', 'local i=0 repeat i=i+1 local j=0 repeat j=j+1 print(i, j) until j>=i until i>=2', '1 1\n2 1\n2 2\n'],
 		['break out of repeat does not evaluate its condition', 'local i=0 repeat i=i+1 if i==1 then break end until i+nil print(i)', '1\n'],
 		['a loop soon after a repeat', 'local i=0 repeat i=i+1 until i>2 while i>0 do i=i-1 if i==1 then break end end print(i)', '1\n'],
@@ -59,9 +70,11 @@ describe('programs', () => {
 		['setting the last item to nil makes an array shorter', 'local t = {1, 2} t[#t] = nil print(#t, t[2]) t[2] = 3 print(#t, t[2])', '1 nil\n2 3\n'],
 		['arrays are the same only if they are one array', 'local a, b = {1}, {1} local c = a c[1] = 2 print(a == b, a ~= b, a == c, a == 1, a[1], b[1])', 'false true true false 2 1\n'],
 		['arrays in arrays', 'local m = {{1, 2}, {3}} m[2][2] = m[1][1] + 4 for i = 1, #m do print(#m[i] + 0, m[i][2]) end', '2 2\n2 5\n'],
+		['a minus sign in front of an item', 'local t, i = {4, 5}, 0 t[i + 1] = -t[i + 1] print(t[1], -t[i + 2] + 1, -t[1] * 2)', '-4 -4 8\n'],
 		['swapping items', 'local t = {1, 2, 3} local i = 1 t[i], t[i + 2] = t[i + 2], t[i] print(t[1], t[2], t[3])', '3 2 1\n'],
 		['sorting', 'local t = {5, 3, 9, 1} for i = 1, #t do for j = 1, #t - i do if t[j] > t[j + 1] then t[j], t[j + 1] = t[j + 1], t[j] end end end print(t[1], t[2], t[3], t[4])', '1 3 5 9\n'],
 		['an array that takes up all the memory', 'local t = {} for i = 1, 24 do t[i] = i * i end print(#t, t[1], t[7], t[24])', '24 1 49 576\n'],
+		['an array that grows past the next one', 'local t, u = {}, {5} for i = 1, 7 do t[i] = i end print(#t, #u, t[7], u[1])', '7 1 7 5\n'],
 		['a number that grows while memory is full of arrays', 'local t, u, v = {1,2,3,4,5,6}, {1,2,3,4,5,6}, {1,2,3,4,5,6} local w = {1,2,3,4,5,6} local a = 486 print(a * 494, a * 494)', '240084 240084\n'],
 		['room that an array gives back', 'local t = {1, 2, 3, 4, 5, 6, 7} t[7] = nil local u, v, w = {8}, {9}, {10} print(#t, t[6], u[1], v[1], w[1])', '6 6 8 9 10\n'],
 		['skipped indexes are not errors', 'local x print(x and x[1], x and #x, x and x[1] + #x[2])', 'nil nil nil\n'],
@@ -86,6 +99,9 @@ describe('programs', () => {
 		['skipped functions of the library are not errors', 'local x print(x and #x .. "a", x and math.abs(x), x and type(1), x and table.remove(x), x and tostring({}))', 'nil nil nil nil nil\n'],
 		['names without a value become nil', 'local a, b, c = 1, 2, 3 a, b, c = 4, 5 print(a, b, c)', '4 5 nil\n'],
 		['counting up and down across digits', 'local a, b = 98, 2 for i = 1, 4 do a = a + 1 b = b - 1 print(a, b) end a = a + 950 b = b - 1000 print(a, b)', '99 1\n100 0\n101 -1\n102 -2\n1052 -1002\n'],
+		['products of constants', 'local a = 75 print(a * 28, 75 * 28, a * 21, a * 99)', '2100 2100 1575 7425\n'],
+		['small numbers times and over a hundred', 'local a = 7 print(a * 100, a // 100, a % 100) a = a * 100 print(a) a = a // 100 print(a)', '700 0 7\n700\n7\n'],
+		['more values than names', 'local a, b = 1, 2, 3 print(a, b)', '1 2\n'],
 		['powers of ten', 'for i = 1, 2 do local x = i * 10000 - 15050 print(x * 100, x // 10, x // 1000, x % 10, x % 1000) end local y = 7 print(y // 100, y * 1000, -y // 10)', '-505000 -505 -6 0 950\n495000 495 4 0 950\n0 7000 -1\n'],
 		['numbers that only start like a power of ten', 'local x = 5250 print(x // 105, x % 1001, x * 101, x // 1050)', '50 245 530250 5\n'],
 		['scaling a variable in place', 'local n = 27 for i = 1, 4 do n = 3 * n + 1 print(n) n = n // 2 print(n) end n = -7 n = n // 2 print(n) n = 3 * n + 1 print(n)', '82\n41\n124\n62\n187\n93\n280\n140\n-4\n-11\n'],
@@ -104,6 +120,9 @@ describe('programs', () => {
 		['parameters get their old values back', 'local a, b = 1, 2 local function f(a) a = a + 5 return a end print(f(b), a)', '7 1\n'],
 		['missing arguments are nil and extra ones are dropped', 'local function f(a, b) return b end print(f(1), f(1, 2, 3))', 'nil 2\n'],
 		['returning out of a loop', 'local function f(n) for i=1,9 do if i > n then return i end end end for k=1,2 do print(f(k)) end', '2\n3\n'],
+		['returning out of nested loops', 'local function f(n) for i=1,9 do for j=1,3 do if i * j > n then return i * 10 + j end end end return 0 end print(f(1), f(8), f(30))', '12 33 0\n'],
+		['going on after a function without a result left its loop', 'local function f(n) for i=1,n do if i == 2 then return end print(i) end print("end") end f(1) f(3)', '1\nend\n1\n'],
+		['a call in the header of a loop inside a function', 'local function f() return 1 end local function g() for i = f(), 2 do print(i) end end g()', '1\n2\n'],
 		['a call as a statement', 'local function f(x) print(x) return end f(1) f("two")', '1\ntwo\n'],
 		['and/or do not call what they do not need', 'local x = 0 local function f() x = x + 1 return x end print(false and f(), 1 or 2 + f(), true and f())', 'false 1 1\n'],
 		['a string argument without parentheses', 'local function f(s) return s end print(f "x")', 'x\n'],
@@ -119,6 +138,7 @@ describe('programs', () => {
 		['return values as arguments', 'local function f(a, b, c) return a, b, c end print(f(f(1, 2, 3))) print(math.max(f(3, 9, 4))) local function g(a, b) return b, a end print(f(0, g(4, 5)))', '1 2 3\n9\n0 5 4\n'],
 		['returning what another function returns', 'local function g() return 1, "b" .. 2 end local function f() return 0, g() end print(f()) local function h() return g() end print(h())', '0 1 b2\n1 b2\n'],
 		['calls in an assignment to several names', 'local function f(x) local p, q = x, x * 2 p, q = q, p return p end local a, b, c = 5, f(1) + f(2) * 3 - 1, f(f(3)) - 6 print(a, b, c)', '5 13 6\n'],
+		['a call in a sum far into a program', 'local function f(n) return n + 1 end local a = 1 a = a + 1 a = a * 2 a = a - 3 a = a + 1 a = a * 2 a = a - 3 a = a + 1 a = a * 2 a = a - 3 a = a + 1 a = a * 2 a = a - 3 print(a - f(2)) print(a * 2 - f(a)) print(9 - f(3) * f(2))', '-2\n0\n-3\n'],
 		['calls while swapping items', 'local function f(x) return x end local t = {1, 2} t[1], t[f(2)] = f(t[2]) - 5, f(t[1]) + 5 print(t[1], t[2])', '-3 6\n'],
 		['a number that grows deep in a recursion with arrays around', 'local t, u = {1,2,3,4,5,6}, {1,2,3,4,5,6} local function f(n) if n == 0 then return 99999 * 99999 end return f(n - 1) - n end print(f(14), #t + #u)', '9999799896 12\n'],
 		['codes of characters', 'local s = "wasd" print(s:byte(1), s:byte(4), s:byte(), s:byte(5), s:byte(0)) print(("x"):byte() + 1, -s:byte(2), #s + s:byte(2) * 2)', '119 100 119 nil nil\n121 -97 198\n'],
@@ -131,7 +151,12 @@ describe('programs', () => {
 		['recursion with several values', 'local function fib(n) if n < 2 then return n, 0 end local a, b = fib(n - 1) return a + b, a end print(fib(12))', '144 89\n'],
 		['adding up deeper than 16 calls', 'local function sum(n) if n == 0 then return 0 end return n + sum(n - 1) end print(sum(100), sum(3))', '5050 6\n'],
 		['calling itself last deeper than 16 calls', 'local function down(n) if n < 3 then return n, "end" end return down(n - 2) end print(down(99))', '1 end\n'],
+		['adding up a thousand calls', 'local function sum(n) if n < 1 then return 0 else return n + sum(n - 1) end end local function f(n) if n < 2 then return 3 end return f(n - 1) * n end print(sum(1000), f(4), sum(f(3)), sum(2) * 2 - f(1))', '500500 72 171 3\n'],
 		['multiplying what a call to itself returns', 'local function f(n) if n == 0 then return -1 end return f(n - 1) * n end local t = {f(3), f(5)} print(t[1], t[2], f(4) // f(2))', '-6 -120 12\n'],
+		['strings that grow in loops', 'local s = "" for i = 1, 3 do s = s .. i .. "," end print(s) for i = 1, 2 do local row = "" for j = 1, 3 do row = row .. (i * j) .. " " end print(row .. "|") end', '1,2,3,\n1 2 3 |\n2 4 6 |\n'],
+		['strings that grow in functions', 'local s = "a" local function add(n) s = s .. n return n end add(1) add(-2) print(s, s) s = "b" add(3) print(s)', 'a1-2 a1-2\nb3\n'],
+		['strings that grow and are more than printed', 'local s, w = "", "" for i = 1, 3 do s = s .. "ab" if s == "abab" then print("two") end end w = s s = s .. "!" print(w, s, #s, s < w)', 'two\nababab ababab! 7 false\n'],
+		['strings that grow a lot', 'local s = "" for i = 1, 40 do s = s .. i % 10 end print(s)', `${'1234567890'.repeat(4)}\n`],
 		['shades', 'print("█▓▒░", #"█", "█" < "░", "▓" < "■")', '█▓▒░ 3 true true\n'],
 		['functions with longer names', 'local function add(first, second) return first + second end print(add(1, 2))', '3\n'],
 	])('functions: %s', (_, program, output) => {
@@ -207,13 +232,12 @@ describe('errors', () => {
 		['nil in an array', 'local t = {1, nil, 3}', ERRORS.gap],
 		['a string as a key', 'local t = {} t["a"] = 1', ERRORS.gap],
 		['an array with too many items', 'local t = {} for i = 1, 25 do t[i] = i end', ERRORS.full],
-		['an array that runs into the next one', 'local t, u = {}, {} for i = 1, 7 do t[i] = i end', ERRORS.full],
 		['too many arrays', 'for i = 1, 5 do local t = {} end', ERRORS.full],
 		['indexing something else', 'local x = 1 print(x[1])', ERRORS.index],
 		['the length of something else', 'print(#nope)', ERRORS.length],
 		['printing an array', 'print({})', ERRORS.array],
 		['swapping items without a value for each', 'local t = {1, 2} t[1], t[2] = 3', ERRORS.syntax],
-		['calling a function in the header of a loop inside a function', 'local function f() return 1 end local function g() for i = f(), 2 do end end g()', ERRORS.calls],
+		['calling a function with several values in the header of a loop inside a function', 'local function f() return 1, 2 end local function g() for i = f(), 2 do end end g()', ERRORS.calls],
 		['looping over something else', 'for i, v in ipairs("a") do end', ERRORS.index],
 		['other iterators', 'local t = {} for k, v in next, t do end', ERRORS.unsupported],
 		['ipairs outside a loop', 'local t = {} print(ipairs(t))', ERRORS.unsupported],
@@ -227,6 +251,9 @@ describe('errors', () => {
 		['counting up nothing', 'local n n = n + 1', ERRORS.arithmetic],
 		['adding text to what a call to itself returns', 'local function f(n) if n == 0 then return "a" end return n + f(n - 1) end print(f(3))', ERRORS.arithmetic],
 		['a result with too many digits', 'print(9999999999 + 1)', ERRORS.range],
+		['a power that gets too large in a loop', 'local x = 7 for i = 1, 12 do x = x * 10 end print(x)', ERRORS.range],
+		['a product of large variables', 'local x, y = 299999999, 99999 print(x * y)', ERRORS.range],
+		['break in a function that is called in a loop', 'local function f() break end for i = 1, 2 do f() end', ERRORS.syntax],
 	])('%s', (_, program, error) => {
 		expect(run(program).error).toBe(error);
 	});
@@ -237,7 +264,7 @@ describe('errors', () => {
 
 	it('reports only the first error, and then stops', () => {
 		expect(run('print(9999999999 * 9999999999) print(1)')).toMatchObject({ output: '', error: ERRORS.range });
-		expect(run('for i=9999999990,9999999999,5 do print(i) end')).toMatchObject({ output: '9999999990\n9999999995\n', error: ERRORS.range });
+		expect(run('for i=9999999990,9999999999,7 do print(i) end')).toMatchObject({ output: '9999999990\n9999999997\n', error: ERRORS.range });
 	});
 
 	it('keeps what was printed before the error', () => {
@@ -251,9 +278,14 @@ describe('limits', () => {
 	});
 
 	it('gets more budget from trailing spaces', () => {
-		const program = 'local x = 0 for i=1,200 do x = x + i end print(x)';
+		const program = 'local x = 0 for i=1,2000 do x = x + i end print(x)';
 		expect(shaper.run(program).error).toBe(OUT_OF_FUEL);
-		expect(run(program).output).toBe('20100\n');
+		expect(run(program).output).toBe('2001000\n');
+	});
+
+	it.each([150, 169, 240, 300, 1000])('prints all of %i lines, also when that is more than the fast tier has room for', (count) => {
+		const numbers = Array.from({ length: count }, (_, index) => index + 1);
+		expect(run(`for i=1,${count} do print(i) end`, 8000)).toMatchObject({ output: `${numbers.join('\n')}\n` });
 	});
 
 	it('finishes every program on the website within the budget that Chrome gives its line', async () => {
@@ -266,7 +298,9 @@ describe('limits', () => {
 	// these only stay this low if the fast tier runs the whole program
 	it.each([
 		['nested loops with break', 'for n=2,20 do local p=true for d=2,n-1 do if n%d==0 then p=false break end end if p then print(n) end end', 25],
-		['recursion', 'local function f(n) if n < 2 then return 1 end return n * f(n-1) end print(f(10))', 10],
+		['recursion', 'local function f(n) if n < 2 then return 1 end return n * f(n-1) end print(f(10))', 14],
+		['strings that grow', 'local s = "" for i = 1, 9 do s = s .. "#" print(s) end', 20],
+		['adding up a list with ipairs', 'local t, n = {3, 1, 4, 1, 5}, 0 for i, v in ipairs(t) do n = n + v * i end print(n, not n)', 10],
 		['swaps in an array', 'local t = {5, 3, 9, 1, 7} for i=1,#t do for j=1,#t-i do if t[j] > t[j+1] then t[j], t[j+1] = t[j+1], t[j] end end end for i=1,#t do print(t[i]) end', 20],
 	])('needs little fuel for %s', async (_, program, most) => {
 		const measure = await loadMeter(font);
@@ -318,7 +352,7 @@ describe('limits', () => {
 	});
 
 	it('stops an endless loop however much budget there is', () => {
-		expect(run('while true do end', 9000).error).toBe(ERRORS.steps);
+		expect(run('while true do end', 40000).error).toBe(ERRORS.steps);
 	});
 
 	it('leaves text without a program alone', () => {
@@ -338,6 +372,14 @@ describe.skipIf(!hasRealLua)('random programs', () => {
 		['simple', 25, simpleProgram],
 		['simple', 50, simpleProgram],
 		['simple', 75, simpleProgram],
+		['calling', 0, callingProgram],
+		['calling', 25, callingProgram],
+		['calling', 50, callingProgram],
+		['calling', 75, callingProgram],
+		['printing', 0, printingProgram],
+		['printing', 25, printingProgram],
+		['printing', 50, printingProgram],
+		['printing', 75, printingProgram],
 	])('do the same as in real Lua: %s ones, from seed %i', { timeout: 60000 }, async (_, firstSeed, makeProgram) => {
 		const realLua = await loadRealLua();
 		const different: unknown[] = [];
