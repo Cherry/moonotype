@@ -25,7 +25,7 @@ It can also run a maze in three dimensions:
 
 That is one line of Lua that casts 20 rays, and you walk by typing `w`, `a`, `s` and `d` into a string at the start of it. There is also a game of snake, a calculator for Rust, and an interpreter for another language, which makes it a font that runs a program that runs a program.
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (628 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (445 KiB).
 
 ## Using it
 
@@ -48,7 +48,7 @@ A small part of Lua:
 
 - integers, strings, `true`, `false` and `nil`
 - `+ - * // %`, comparisons, `and`, `or`, `not` and parentheses
-- `local`, and assignment to up to 3 names at once
+- `local`, and assignment to up to 3 names at once, or 6 in the fast tier
 - `if`, `while`, `repeat`, `for` with a step, `do` and `break`
 - `..`, `#s`, all six comparisons between strings, and the escapes `\n`, `\t`, `\\`, `\"` and `\'`
 - `print`, `type`, `tostring`, `math.max`, `math.min` and `math.abs`
@@ -68,9 +68,8 @@ Where it differs from real Lua:
 - A program can use 12 names and 30 strings, and nest blocks 5 deep, or 4 deep in a function.
 - Each name is one variable for the whole program, so an inner `local` with the same name overwrites the outer one, and a loop variable outlives its loop.
 - Functions are defined at the top level with `function f(a, b)` or `local function f(a, b)`, and are not values. Only their parameters are separate for each call.
-- Recursion goes 16 calls deep before `stack overflow`, or less when every call has more to keep, and a function cannot call itself from inside its own loop.
-- There is no limit to the depth when a function has one parameter and calls itself in one place, as in `return f(n - 1)`, `return n * f(n - 1)` or `return n + f(n - 1)`.
-- A function cannot be called in the header of a `for` inside a function.
+- Recursion goes about 100 calls deep before `stack overflow` in the fast tier, which is described below, and 16 calls or less in other programs. In those, a function also cannot call itself from inside its own loop, or be called in the header of a `for` inside a function.
+- There is no limit to the depth when a function ends by calling itself, as in `return f(n - 1)`. In the fast tier the same goes for `return n + f(n - 1)` and `return n * f(n - 1)`, if one of the 6 names is still free and the function has no loops, no other calls and only returns whole numbers otherwise.
 - A call that returns nothing prints `nil`.
 - All arrays share room for 24 items, given out 6 at a time. An array takes the next 6 when it grows, so it can only do that while nothing else has them. An array that is no longer used keeps its room. Running out is a `no room left for arrays` error.
 - Arrays start at 1 and cannot have gaps: only the item after the last can be added, and only the last can be set to `nil`.
@@ -94,14 +93,14 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 | Program | Line length | Needs, HarfBuzz 15.0 | Needs, Chromium main |
 | --- | --- | --- | --- |
 | squares of 1 to 5 | 30 | 30 or less | 3 |
-| FizzBuzz to 15 | 135 | 135 or less | 15 |
+| FizzBuzz to 15 | 135 | 135 or less | 12 |
 | Fibonacci below 1,000 | 62 | 62 or less | 6 |
-| primes up to 20 | 105 | 105 or less | 20 |
+| primes up to 20 | 105 | 105 or less | 13 |
 | factorial of 10, recursive | 81 | 81 or less | 8 |
-| sorting 5 numbers | 147 | 147 or less | 17 |
-| Collatz steps from 27 (111 of them) | 86 | 86 or less | 19 |
+| sorting 5 numbers | 147 | 147 or less | 13 |
+| Collatz steps from 27 (111 of them) | 86 | 86 or less | 16 |
 
-None of these need extra spaces. All of them run in the fast tier, which is described below. Without it they would need between 1.4 and 3.3 times as much.
+None of these need extra spaces. All of them run in the fast tier, which is described below. Without it they would need about 4 to 12 times as much, and some of them extra spaces.
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
 
@@ -111,19 +110,28 @@ When fuel runs out, the drawn program occasionally loses a word, because HarfBuz
 
 ## Compared with Ferristype
 
-[Ferristype](https://github.com/WalshyDev/ferristype) is a font that runs Rust, made because this one exists. It is very good, so this one had to get faster, and then so did that one, and then so did this one. These are the seven programs from its README, in Lua here and in Rust there:
+[Ferristype](https://github.com/WalshyDev/ferristype) is a font that runs Rust, made because this one exists. It is very good, so this one had to get faster, and then so did that one, and so on. These are the 16 programs from its benchmark, in Lua here and in Rust there:
 
 | Program | Fuel, Moonotype | Fuel, Ferristype | Time, Moonotype | Time, Ferristype |
 | --- | --- | --- | --- | --- |
-| squares | 3 | 3 | **0.4 ms** | 0.6 ms |
-| FizzBuzz | **15** | 16 | **0.8 ms** | 1.4 ms |
-| Fibonacci | **6** | 9 | **0.6 ms** | 1.0 ms |
-| primes | **20** | 26 | **1.3 ms** | 1.9 ms |
-| factorial | **8** | 13 | **0.7 ms** | 1.1 ms |
-| sorting | **17** | 23 | **1.0 ms** | 1.8 ms |
-| Collatz | **19** | 46 | **1.7 ms** | 3.1 ms |
+| squares of 1 to 5 | **2.0** | 2.4 | **258 µs** | 263 µs |
+| FizzBuzz to 15 | **11.9** | 12.7 | **726 µs** | 773 µs |
+| Fibonacci below 1,000 | **5.1** | 7.7 | **583 µs** | 658 µs |
+| primes up to 20 | **12.1** | 23.5 | **1,054 µs** | 1,184 µs |
+| factorial of 10, recursive | **7.9** | 11.5 | 627 µs | **586 µs** |
+| sorting 5 numbers | **12.7** | 21.9 | **880 µs** | 976 µs |
+| Collatz from 27 | **15.8** | 35.6 | **1,312 µs** | 2,262 µs |
+| sum of digits | **6.7** | 8.5 | 644 µs | **603 µs** |
+| greatest common divisor, recursive | **13.6** | 15.2 | 961 µs | **848 µs** |
+| ninth Fibonacci number, recursive | **60.2** | 88.9 | **2,663 µs** | 2,792 µs |
+| 7 to the power of 77, modulo 1,009 | **21.0** | 21.7 | 1,466 µs | **1,438 µs** |
+| numbers with six digits | **12.0** | 12.1 | 952 µs | **777 µs** |
+| conditions with `and` and `or` | **17.3** | 24.0 | 1,280 µs | **1,218 µs** |
+| Pythagorean triples below 14 | **121.8** | 368.1 | **9,377 µs** | 12,872 µs |
+| squares of odd numbers below 60 | **18.9** | 33.3 | **1,656 µs** | 1,837 µs |
+| no loops | **4.9** | 7.2 | **481 µs** | 508 µs |
 
-Fuel is the length of line that the program needs with HarfBuzz from Chromium's main branch. Time is how long Edge takes to lay the line out, as the median of 41 runs on one computer in December 2026. Before rounding up, squares needs 2.4 here and 2.7 there. Ferristype is the smaller download, at 398 KiB, and it has larger arrays. These are all programs for the fast tier, so they say nothing about how the two compare on others.
+Fuel is how many characters' worth of operations the program needs with HarfBuzz from Chromium's main branch, before rounding up. Time is how long HarfBuzz takes to shape the line, as the best of 14 runs that took turns on one computer in December 2026. Moonotype is the smaller download by a little, at 445 KiB against 449 KiB. These are all programs for the fast tier, so they say nothing about how the two compare on others.
 
 Moonotype runs Rust too, as long as it is one `println!` with some arithmetic in it.
 
@@ -132,7 +140,7 @@ Moonotype runs Rust too, as long as it is one `println!` with some arithmetic in
 The line of glyphs is the machine's memory, and lookups are its instructions.
 
 1. Lookups put an invisible token next to each word, number and symbol in the text.
-2. The tokens move to the start of the line, away from the text, and common sequences are joined: `print(i)` becomes one token, and so does `+ 1`. Whole statements like `n = n // 2` and `if a < b then` become one token too, and change the variable right where it is in memory.
+2. The tokens move to the start of the line, away from the text, and common sequences are joined: `print(i)` becomes one token, and so does `+ 1`. For the fast tier, whole statements like `n = n // 2` and `if a < b then` become one token too.
 3. An invisible glyph in front of them expands into memory: one glyph per cell, where the glyph is the value. `A.3=7` is a different glyph from `A.3=8`.
 4. A contextual lookup matches the cells it needs, replaces them, and calls other lookups. Mark filtering lets each one see only its own cells, however far apart they are. That makes it a procedure.
 5. Strings made by `..` are kept after the tokens, as a row of pieces: strings from the program, digits and letters. A mark says where each string ends, so a longer one can go on in the same row, and the shorter one is still there.
@@ -142,29 +150,45 @@ The line of glyphs is the machine's memory, and lookups are its instructions.
 
 ### The fast tier
 
-Most of the work above is moving between memory and the program counter. Programs that only use the common parts of Lua can do without, so the font tries that first, before there is any memory. The token that is next is replaced by a hot copy of itself, which has rules of its own. It looks ahead to the variables, changes them, and makes the token after it hot. An invisible glyph in front of the tokens does what has to go backwards: jumps and printing.
+Most of the work above is moving between memory and the program counter. Programs that only use the common parts of Lua can do without, so the font tries that first, before there is any memory. There is no program counter in the line, because it is the place that HarfBuzz is matching at. The lookup for a token looks ahead to the variables, changes them, and calls the lookup for the token after it. A loop calls the lookups of its body from its start, over and over.
 
-This is for numbers from -99,999 to 3,699,999, up to 6 names, one array, functions with one parameter, `if`, `while`, `for` without a step, and printing. A program with anything else in it, like joined strings, `and`, `or`, parentheses, a minus sign in front of a value or a change to one item of an array, goes to the machine above. So does one that has an error or a number that gets too big half way. What it printed is taken back, and it starts again. The fast tier takes room and time that those programs would otherwise have, which makes them about 5 to 15% slower than in the version before it.
+This is for programs with:
+
+- up to 6 names and numbers with up to 10 digits
+- functions with up to 3 parameters and one result, which are called in up to 8 places
+- `if`, `while`, `repeat`, `for` and `ipairs`. The step of a `for` can be a variable, 1, 2, 3, 4, 5 or 10, or one of those with a minus sign.
+- `and`, `or`, `not`, minus signs and parentheses
+- `print`, `io.write` and `tostring`, and `..` in those
+- up to 2 arrays of numbers, with up to 24 items each
+- strings that grow, as in `s = s .. x`, and are only printed. Each takes the place of an array, and every value that is added is an item.
+
+A program with anything else in it goes to the machine above. So does one that has an error, multiplies or divides by a number that is too large, calls too deep or prints more than about 160 values, or about 1,000 if there are at least 60 spaces at the end of the line. What it printed is taken back, and it starts again.
+
+Numbers from -100 to 999 are a single glyph, and larger ones are five glyphs with two digits each. Values that wait for something, like the left side of an operator, are kept right after their statement, because distance is what HarfBuzz charges for.
+
+The machine no longer has the joined statements that the fast tier uses. That makes the font a lot smaller, but programs that need the machine take about one and a half times as long as they did when it had them, and up to four times in the worst case.
 
 ### The machine
 
 A number is a sign and decimal digits. Memory starts with room for 2 digits and grows when a number needs more. Multiplying and dividing by one digit take a single sweep across the digits; longer numbers use long multiplication and division, except that 10, 100 and so on only move digits.
 
-A function that ends by calling itself does not need a deeper call. It starts again with a new argument, and keeps what is left to multiply or add in a register.
+A function that ends by calling itself does not need a deeper call. It changes its parameters and starts again.
 
 Distance is what costs the most, so most of the design is about keeping memory, tokens and the program counter close together.
 
-HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. That used to be about half of the time that a program like primes took, so now the rules that are likeliest to match go first. Rules that need the same second glyph go together, because HarfBuzz skips all of those at once if it is another one. There are about 8,600 tokens, so the lookup that fetches the next one only has a rule each for the common ones, in groups that the program counter names. It finds the others by their row in a grid, and then by their column.
+HarfBuzz also tries the rules of a lookup one by one, which takes time but no fuel. That used to be about half of the time that a program like primes took, so now the rules that are likeliest to match go first. Rules that need the same second glyph go together, because HarfBuzz skips all of those at once if it is another one. There are about 4,300 tokens, so the lookup that fetches the next one only has a rule each for the common ones, in groups that the program counter names. It finds the others by their row in a grid, and then by their column.
 
 | File | What it does |
 | --- | --- |
 | `src/lua.ts` | the interpreter: lexer, arithmetic, statements, printing |
 | `src/fast.ts` | the fast tier |
+| `src/arithmetic.ts` | the arithmetic of the fast tier |
 | `src/fuse.ts` | the statements that become one token |
 | `src/machine.ts` | cells and procedures, on top of lookups |
 | `src/otl.ts` | writes the GSUB, GPOS and GDEF tables |
 | `src/share.ts` | combines lookups, because there is only room for about 5,000 |
 | `src/font.ts` | reads the source font, writes the new one |
+| `src/woff2.ts` | compresses the font more than the usual packer does |
 | `src/build.ts` | puts the font together |
 | `src/shape.ts` | runs programs with HarfBuzz, for tests and scripts |
 | `test/harfbuzz/` | a build of a newer HarfBuzz that counts what each lookup costs |
@@ -181,12 +205,14 @@ node scripts/profile.ts "print(1+2)"
 node scripts/fuel.ts
 node scripts/fuzz.ts 100
 node scripts/fuzz.ts 100 0 simple
+node scripts/fuzz.ts 100 0 calling
+node scripts/fuzz.ts 100 0 printing
 node scripts/screenshot.ts dist/index.html .cache/shots
 ```
 
 `npm run build` writes the font and the website in `site/` to `dist/`. `npm run dev` does that and serves it.
 
-`npm test` and `scripts/fuzz.ts` compare random programs with real Lua, from a built checkout of [workers-lua](https://github.com/Cherry/workers-lua) next to this one. Set `WORKERS_LUA` if it is somewhere else. Without one, `npm test` skips that part. `simple` makes programs that mostly fit in the fast tier.
+`npm test` and `scripts/fuzz.ts` compare random programs with real Lua, from a built checkout of [workers-lua](https://github.com/Cherry/workers-lua) next to this one. Set `WORKERS_LUA` if it is somewhere else. Without one, `npm test` skips that part. `simple` makes programs that mostly fit in the fast tier, `calling` makes ones with functions, recursion and lists, and `printing` makes ones with strings that grow, joined values and loops with steps.
 
 ## Releasing
 

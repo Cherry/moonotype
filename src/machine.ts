@@ -29,7 +29,7 @@ export interface ProcRule {
 	/** New cell values. */
 	set?: Record<string, string>;
 	/** Lookups to run at a matched cell, or at `find` under the name FOUND. These may insert and delete glyphs. */
-	at?: Record<string, Lookup>;
+	at?: Record<string, Lookup | Rule['actions']>;
 	/** Procedures to run afterwards, in order. */
 	call?: Lookup[];
 }
@@ -115,8 +115,11 @@ export class Machine {
 			.flatMap(([name, value]) => this.change(name, value).map((lookup): [number, Lookup] => [position(name), lookup]));
 		// a lookup that changes the number of glyphs shifts the positions after it, so these run last to first
 		actions.push(...Object.entries(at)
-			.map(([name, lookup]): [number, Lookup] => [position(name), lookup])
-			.toSorted(([first], [second]) => second - first));
+			.map(([name, own]) => {
+				return { at: position(name), own: Array.isArray(own) ? own : [[0, own]] as Rule['actions'] };
+			})
+			.toSorted((first, second) => second.at - first.at)
+			.flatMap(({ at: start, own }) => own.map(([index, lookup]): [number, Lookup] => [start + index, lookup])));
 		actions.push(...call.map((lookup): [number, Lookup] => [0, lookup]));
 		return { input, actions };
 	}

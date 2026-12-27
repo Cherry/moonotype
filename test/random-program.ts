@@ -580,3 +580,168 @@ export function simpleProgram(seed: number): string {
 		'print(a, b)',
 	].join(' ');
 }
+
+/** Writes random programs about what is easiest to get wrong: leaving loops in functions, deep recursion, lists of different lengths, and items that go away. */
+export function callingProgram(seed: number): string {
+	const random = seeded(seed);
+	const below = (count: number): number => Math.floor(random() * count);
+	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
+	const repeat = <T>(count: number, make: () => T): T[] => Array.from({ length: count }, make);
+	const comparison = (): string => pick(['<', '>', '<=', '>=', '==', '~=']);
+	const small = (): string => String(below(9));
+	const value = (names: string[]): string => pick([
+		small,
+		() => pick(names),
+		() => `${pick(names)} ${pick(['+', '-', '*'])} ${pick([small(), ...names])}`,
+		() => `${pick(names)} ${pick(['//', '%'])} ${1 + below(12)}`,
+	])();
+	const test = (names: string[]): string => `${value(names)} ${comparison()} ${pick([small(), ...names])}`;
+	const change = (): string => pick([() => `m = ${value(['m', 'n'])} % 100`, () => 'print(m)', () => `if ${test(['m', 'n'])} then break end`, () => `if ${test(['m', 'n'])} then return ${value(['m', 'n'])} end`])();
+	const changes = (): string => repeat(1 + below(2), change).join(' ');
+
+	const loop = (): string => pick([
+		() => `for i = ${below(3)}, ${pick(['n', String(1 + below(6))])} do if ${test(['i', 'm', 'n'])} then return ${pick(['i', 'm', 'i + n', ''])} end ${changes()} end`,
+		() => `for i = 1, ${1 + below(4)} do for j = 1, 3 do if i * j ${comparison()} n then ${pick(['return i * 10 + j', 'break'])} end ${changes()} end end`,
+		() => `local i = 0 while i < ${1 + below(6)} do i = i + 1 ${changes()} end`,
+		() => `local i = 0 repeat i = i + 1 ${changes()} until i > ${below(6)}`,
+	])();
+	const last = (): string => pick(['return m', 'return n', 'return n + m', 'print(m)', '']);
+	const recursion = (): string => pick([
+		`if n < 1 then return m end return ${pick(['n + f(n - 1, m)', 'f(n - 1, m) + n', 'f(n - 1, m + 1)', 'f(n - 1, n) - m', 'f(n // 2, m) + 1'])}`,
+		`if n < 1 then return m end m = m + f(n - ${1 + below(3)}, 1) return m`,
+		'if n > 0 then f(n - 1, m) print(n, m) end',
+	]);
+	const isRecursive = random() < 0.4;
+	const body = isRecursive ? recursion() : `${loop()} ${last()}`;
+	const argument = (): string => (pick(isRecursive ? [small(), 'a % 12', '19', '40'] : [small(), 'a % 12']));
+	const call = (): string => `f(${argument()}, ${pick([small(), 'b'])})`;
+	const list = (count: number): string => repeat(count, () => value(['a', 'b'])).join(', ');
+	const statement = (): string => pick([
+		// without parentheses, a call that returns nothing would print nothing, which the font does not support
+		() => `print((${call()}))`,
+		() => `print(${call()} ${pick(['+', '-', '*'])} 2, ${small()})`,
+		call,
+		() => `for k = 1, ${1 + below(4)} do print((f(k, b))) end`,
+		() => `a = ${pick(['nil', small()])} b = a or ${small()} a = b`,
+		() => `a, b, c = ${list(1 + below(4))} print(a, b, c) a, b, c = 1, 2, 3`,
+		() => `t[#t] = nil print(#t, t[1], t[3]) t[#t + 1] = ${small()}`,
+		() => `t[#t + 1] = ${pick(['nil', small(), 'a'])} t[1] = a print(#t, t[#t])`,
+		() => `for k = 1, ${pick([3, 57, 70])} do print("ab") end`,
+		() => `for k = 1, 9 do if k ${comparison()} ${small()} then break end t[1] = k end print(t[1])`,
+	])();
+	return `local t = {${list(1 + below(4)).replaceAll(/[ab]/g, '7')}} local a, b, c = ${list(3).replaceAll(/[ab]/g, '5')} local function f(n, m) ${body} end ${repeat(1 + below(4), statement).join(' ')} print(a, b, c)`;
+}
+
+/** Writes random programs about strings that grow, joined values, steps of loops, and what loops only look at once. */
+export function printingProgram(seed: number): string {
+	const random = seeded(seed);
+	const below = (count: number): number => Math.floor(random() * count);
+	const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
+	const chance = (odds: number): boolean => random() < odds;
+	const repeat = <T>(count: number, make: () => T): T[] => Array.from({ length: count }, make);
+	// the fast tier has room for 6 names, so each program only has some of these: a word, a condition, a step, a list or a function
+	const extras = new Set(repeat(1 + below(2), () => pick(['w', 'p', 'k', 't', 'f'])));
+	const has = <T>(extra: string, items: T[]): T[] => (extras.has(extra) ? items : []);
+	const isUnusual = chance(0.35);
+	const loopNames: string[] = [];
+	const word = (): string => `"${pick(WORDS)}"`;
+	const name = (): string => pick(['a', ...has('k', ['k']), ...loopNames]);
+	const number = (): string => pick([
+		() => String(below(pick([4, 30, 1200]))),
+		name,
+		name,
+		() => `${name()} ${pick(['+', '-', '*'])} ${pick([name(), String(below(9))])}`,
+		() => `-${name()}`,
+		() => `${name()} ${pick(['//', '%'])} ${1 + below(9)}`,
+		...has('t', [() => `t[${1 + below(2)}]`, () => `${pick(['-', ''])}t[${name()} ${pick(['+', '-'])} 1]`]),
+	])();
+	const test = (): string => pick([
+		() => `${name()} ${pick(['<', '>', '<=', '>=', '==', '~='])} ${number()}`,
+		() => `not (${name()} ${pick(['<', '=='])} ${below(9)})`,
+		() => `${name()} % 2 == 0 ${pick(['and', 'or'])} ${name()} > ${below(9)}`,
+		...has('p', [() => 'p', () => 'not p', () => `p ${pick(['==', '~='])} ${pick(['nil', 'true'])}`]),
+		...has('w', [() => `w ${pick(['==', '~='])} ${word()}`]),
+	])();
+	const part = (): string => pick([
+		word,
+		number,
+		() => `(${number()})`,
+		() => `tostring(${number()})`,
+		...has('w', [() => 'w']),
+		...has('p', [() => 'tostring(p)']),
+		...has('f', [() => `f(${number()})`]),
+	])();
+	const joined = (makePart: () => string): string => repeat(1 + below(3), makePart).join(' .. ');
+	const printed = (): string => pick([() => 's', () => joined(() => pick([part(), 's'])), number, ...has('p', [() => 'p', () => 'not p'])])();
+	function body(depth: number): string {
+		// eslint-disable-next-line @typescript-eslint/no-use-before-define -- statements contain each other
+		return repeat(1 + below(2), () => statement(depth - 1)).join(' ');
+	}
+	const loop = (depth: number): string => {
+		const counter = LOOP_NAMES[loopNames.length]!;
+		const [start, variable] = pick([
+			() => [`for ${counter} = ${below(12)}, ${below(12)}, ${pick(['-1', '-2', '2', '3', '5', '7', ...has('k', ['k', 'k', '-k'])])} do`, counter],
+			() => [`for ${counter} = ${name()}, ${pick([name(), String(below(40))])}, ${pick(['10', '4', 'a', ...has('k', ['k', 'k'])])} do`, counter],
+			() => [`for ${counter} = 1, ${below(5)} do`, counter],
+			...has('t', [() => [`for ${chance(0.5) ? '_' : counter}, v${loopNames.length} in ipairs(t) do`, `v${loopNames.length}`]]),
+		])() as [string, string];
+		loopNames.push(variable);
+		const inside = `${body(depth)}${chance(0.2) ? ` if ${test()} then break end` : ''}`;
+		loopNames.pop();
+		return `${start} ${inside} end`;
+	};
+	const grow = (): string => `s = s .. ${joined(part)}`;
+	const block = (depth: number): string => pick([
+		loop,
+		loop,
+		() => `a = ${1 + below(4)} repeat a = a - 1 ${chance(0.5) ? grow() : `print(${printed()})`} until a < 1${chance(0.3) ? ` or ${test()}` : ''}`,
+		() => `if ${test()} then ${body(depth)}${chance(0.5) ? ` else ${body(depth)}` : ''} end`,
+	])(depth);
+	const usual = [
+		grow,
+		grow,
+		() => `print(${repeat(1 + below(2), printed).join(', ')})`,
+		() => String.raw`io.write(${pick([number(), 's', joined(part)])}, "\n")`,
+		() => `s = ${word()}`,
+		() => `a = ${number()} a = a % 50`,
+		() => 'print()',
+		...has('w', [() => `w = ${word()}`]),
+		...has('p', [() => `p = ${test()}`]),
+		...has('f', [() => `f(${number()})`, () => `a = f(${number()}) % 50`]),
+	];
+	// the fast tier has to notice these, because it does not keep `s` as a string and looks at some values only once
+	const unusual = [
+		() => `if s ${pick(['==', '~='])} ${word()} then print(1) end`,
+		() => 'print(#s)',
+		() => 's = "<" .. s',
+		() => 's = s .. s',
+		...has('w', [() => 'w = s']),
+		...has('k', [() => `k = ${1 + below(4)}`]),
+		...has('t', [() => `t[${1 + below(2)}] = ${name()} ${pick(['+', '-', '*'])} ${below(9)}`, () => 'if #t < 5 then table.insert(t, 1) end']),
+	];
+	const statement = (depth: number): string => {
+		if (depth > 0 && chance(0.45)) {
+			return block(depth);
+		}
+		return pick(isUnusual ? [...usual, ...unusual] : usual)();
+	};
+	const definition = pick([
+		'return n + 1',
+		's = s .. n return n',
+		'a = 3 return n',
+		'if n < 1 or n > 9 then return 0 end return f(n - 1)',
+		...has('t', ['t[1] = n return n']),
+		...has('k', ['k = 3 return n']),
+	]);
+	return [
+		`local s = ${word()}`,
+		`local a = ${below(20)}`,
+		...has('w', [`local w = ${word()}`]),
+		...has('p', [`local p = ${pick(['true', 'false', 'nil'])}`]),
+		...has('k', [`local k = ${1 + below(4)}`]),
+		...has('t', [`local t = {${repeat(2 + below(3), () => String(below(20))).join(', ')}}`]),
+		...has('f', [`local function f(n) ${definition} end`]),
+		...repeat(2 + below(3), () => statement(2)),
+		'print(s, a)',
+	].join(' ');
+}

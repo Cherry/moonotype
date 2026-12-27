@@ -3,16 +3,15 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import wawoff from 'wawoff2';
-
 import { buildFont } from '../src/build.ts';
 import { HEADER_LIMIT } from '../src/otl.ts';
+import { packWoff2 } from '../src/woff2.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dist = path.join(root, 'dist');
 
 const { bytes, stats } = buildFont();
-const compressed = await wawoff.compress(bytes);
+const compressed = await packWoff2(bytes);
 
 fs.rmSync(dist, { recursive: true, force: true });
 fs.cpSync(path.join(root, 'site'), dist, { recursive: true });
