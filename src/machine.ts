@@ -42,13 +42,31 @@ const BLOCK = 64;
  * HarfBuzz skips a pass at once if nothing on the line is in the same block as the glyphs that the pass starts at. Most
  * passes start at these, so they are in blocks that programs in the fast tier hardly ever use.
  */
-export const QUIET = { head: 12, line: 8, strings: 191 };
+export const QUIET = { head: 21, line: 917, strings: 442 };
 type Quiet = keyof typeof QUIET;
 
 /** Cells with more values than this are set in two steps. One step needs a lookup for each value. */
 const MAX_DIRECT_VALUES = 64;
 /** How many procedures can be combined into one lookup. The lookups that set cells also set these, so more would need new ones. */
 const OPCODES = MAX_DIRECT_VALUES;
+
+/**
+ * HarfBuzz charges for the distance from the start to the end of each match, unless the end has a lower number than the
+ * start. The start is counted in the new line and the end in the old one, so a pass that adds this much first is exempt.
+ */
+const PADDING = 128;
+
+/** A glyph at the start of the line, and what it takes for a pass to add a lot of glyphs there. */
+export interface Padding {
+	seed: number;
+	glyph: number;
+	/** For the pass that needs padding, which has to see the seed. */
+	rule: Rule;
+	/** The same, for a pass that looks further ahead. */
+	ruleFor: (length: number, from?: number) => Rule;
+	/** For right after that pass. */
+	remove: Lookup;
+}
 
 interface Grid {
 	/** How many rows there are, and how many values are in each. */
@@ -188,6 +206,20 @@ export class Machine {
 		this.names[id] = name;
 		this.marks.add(id);
 		return id;
+	}
+
+	padding(name: string, mark = (name_: string): number => this.mark(name_)): Padding {
+		const [seed, glyph] = [mark(`seed of ${name}`), mark(`padding of ${name}`)];
+		const ruleFor = (length: number, from = seed): Rule => {
+			return { input: [[from]], actions: [[0, { name: `add ${length} padding of ${name}`, replace: new Map([[from, [seed, ...Array.from({ length }, () => glyph)]]]) }]] };
+		};
+		return {
+			seed,
+			glyph,
+			rule: ruleFor(PADDING),
+			ruleFor,
+			remove: { name: `remove padding of ${name}`, replace: new Map([[glyph, []]]) },
+		};
 	}
 
 	/** Adds cells that share one list of values. The first value is the one a cell starts with. */

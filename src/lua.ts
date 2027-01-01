@@ -68,8 +68,12 @@ const PRINTED_TENS = '9';
  * the whole line, also after the fast tier has run the program, so there should not be too many.
  */
 const RUN_PASSES: [passes: number, ticks: number][] = [[8, 16], [26, 64], [18, 1024]];
+/** Each of those adds this much padding. More saves a bit of fuel, but adding and removing it takes longer than that saves. */
+const PASS_PADDING = 64;
 /** The same allowance limits how much text one pass can fill in. */
 const TEXT_PASSES = 64;
+/** How many of those add padding. Few programs need more, and it takes another pass to remove it. */
+const PADDED_TEXT_PASSES = 3;
 /** It also limits how many copies of a string can be started together, because each one gets a glyph that the copying starts from. */
 const COPIES_AT_ONCE = 56;
 /** Spare glyphs to delete whenever memory grows, so that the growth does not count towards that allowance either. */
@@ -81,8 +85,10 @@ const MOST_SPARES_USED = 5;
 const CELLS_PER_SUPPLY = 4;
 /** Memory can grow by 8 columns before used spares come back, so this is 8 for each cell. */
 const SPARES_SUPPLIED = 32;
-/** How many tokens are moved out of the text before going back to the start of the line. */
-const GATHERED_PER_TRIP = 8;
+/** How many tokens are copied to the start of the line before one trip removes them from the text. */
+const GATHERED_PER_TRIP = 4;
+/** HarfBuzz keeps track of 64 glyphs in a rule, and each token that is gathered becomes one of those. */
+const TRIPS_AT_ONCE = 15;
 /** Output wraps after this many characters. */
 export const PAGE_WIDTH = 80;
 
@@ -368,7 +374,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		return { name, replace: substitution };
 	};
 	const raw = (name: string, filter: GlyphSet, rules: Rule[]): Lookup => {
-		return { name, filter, rules };
+		return { name, filter, isFar: true, rules };
 	};
 	/** Actions that run lookups where the rule starts, one after the other. */
 	const inOrder = (lookups: Lookup[]): Rule['actions'] => lookups.map(lookup => [0, lookup]);
@@ -535,6 +541,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	// Right after the tokens, because classes of glyphs that are close together pack a lot better.
 	const tokenRows = range(rowSize).map(row => machine.mark(`token row ${row}`));
 	const gathering = machine.mark('gathering');
+	/** Every other token is one of these while they are gathered. */
+	const otherTokens = new Map(tokenNames.map(name => [name, machine.mark(`other token ${name}`)]));
 	const token = (name: string): number => tokens.get(name)!;
 	const tokensOf = (names: string[]): number[] => names.map(name => token(name));
 	const eof = token('eof');
@@ -564,6 +572,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const startIdle = machine.quietMark('strings', 'start idle');
 	const startCopying = machine.quietMark('strings', 'start copying');
 	const startDone = machine.mark('start done');
+	const textPadding = machine.padding('strings', name => machine.quietMark('strings', name));
 
 	// ---- memory -----------------------------------------------------------------------------------------------------
 
@@ -3270,9 +3279,23 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		const calls = ticks > 16 ? range(ticks / 16).map(() => run(16)) : range(ticks).map(() => tick);
 		return machine.proc(`run ${ticks}`, [{ when: { MODE: running }, call: calls }]);
 	});
+	const passPadding = machine.padding('passes', name => machine.quietMark('line', name));
+	/** What a pass leaves of the seed. Only the commit after it turns this back, so passes after the end have no seed to look at. */
+	const usedSeed = machine.quietMark('line', 'used seed of passes');
+	const addPadding = replace('add padding to pass', [[passPadding.seed, [usedSeed, ...range(PASS_PADDING).map(() => passPadding.glyph)]]]);
+	/** A pass of the machine, which adds its padding before it gets to HEAD. */
+	const paddedRun = memo((ticks: number): Lookup => {
+		const { name, filter, rules } = run(ticks);
+		const [[, ...needed]] = rules!.map(({ input }) => input) as [GlyphSet[]];
+		const add: Rule = { input: [[passPadding.seed], [machine.head], ...needed], actions: [[0, addPadding]] };
+		return { name, filter: [...filter!, passPadding.seed], rules: [add, ...rules!] };
+	});
 	// moves HEAD past what was printed, so nothing has to look past it any more
 	const commit = replace('commit output', [
 		[machine.head, []],
+		[passPadding.glyph, []],
+		[passPadding.seed, []],
+		[usedSeed, [passPadding.seed]],
 		[line, [machine.head, line]],
 		...usedSpares.map((glyph, index): [number, number[]] => [glyph, range(SPARES_USED * (index + 1)).map(() => spare)]),
 	]);
@@ -3314,11 +3337,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	};
 	const recolor = (variant: Variant): Lookup => replace(`to ${variant}`, CHARACTERS.map(char => [plain(char), [variantOf(variant, char)]]));
 	const toComment = recolor('comment');
-	const beside = machine.mark('beside gathering');
+	const padding = machine.padding('line');
 
 	const start = context('start', [
 		{ back: [visible], input: [visible], actions: [] },
-		{ input: [visible], actions: [[0, replace('boot', visible.map(glyph => [glyph, [boot, gathering, ...range(GATHERED_PER_TRIP - 1).map(() => beside), glyph]]))]] },
+		{ input: [visible], actions: [[0, replace('boot', visible.map(glyph => [glyph, [padding.seed, boot, gathering, glyph]]))]] },
 	]);
 
 	// Quotes keep a glyph of their own per end, and the text between them is recoloured so nothing else lexes it.
@@ -3332,9 +3355,8 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	const inBlock = variants.block.values().toArray();
 	const bracket = variantOf('block', ']');
 	const notBracket = inBlock.filter(glyph => glyph !== bracket);
-	const stringsAndComments = context('strings and comments', [
+	const insideRules: Rule[] = [
 		{ back: [notBracket], input: [everyPlain], actions: [[0, toBlock]] },
-		{ back: [[bracket], notBracket], input: [everyPlain], actions: [[0, toBlock]] },
 		{ back: [variants.comment.values().toArray()], input: [everyPlain], actions: [[0, toComment]] },
 		...escaped.flatMap(({ variant, lead, glyphs }): Rule[] => {
 			const others = CHARACTERS.filter(char => !(char in ESCAPES));
@@ -3348,6 +3370,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			const inside = [openQuote(quote), ...escaped[index]!.glyphs.values(), ...CHARACTERS.filter(char => char !== quote).map(char => variantOf(variant, char))];
 			return { back: [inside], input: [everyPlain], actions: [[0, recolor(variant)]] };
 		}),
+	];
+	const stringsAndComments = context('strings and comments', [
+		// most characters are not inside anything, so that takes a single check
+		{ back: [insideRules.flatMap(({ back }) => [...back![0]!])], input: [everyPlain], actions: [[0, context('inside strings and comments', insideRules)]] },
+		{ back: [[bracket], notBracket], input: [everyPlain], actions: [[0, toBlock]] },
 		...quotes.map(({ quote }): Rule => {
 			return {
 				input: [[plain(quote)]],
@@ -3913,9 +3940,10 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 			...wordGlyphs.entries().map(([name, glyph]) => withSpace(`code ${name}`, glyph, drawings.get(glyph)!)),
 		],
 	};
-	// Moves the tokens to the start of the line one at a time. One lookup picks a row of tokens and the next picks from it,
+	// Moves the tokens to the start of the line. One lookup picks a row of tokens and the next picks from it,
 	// which takes far fewer than one for each token.
 	const finishGathering = replace('finish gathering', [[boot, [gathered]]]);
+	const finishTokens = replace('gather the last token', [[gathering, [eof]]]);
 	const placeRow = tokenRows.map((glyph, row) => replace(`gather row ${row}`, [[gathering, [glyph, gathering]]]));
 	const placeColumn = range(rowSize).map(column => replace(`gather column ${column}`, tokenRows.flatMap((glyph, row): [number, number[]][] => {
 		const name = tokenNames[(row * rowSize) + column];
@@ -3923,40 +3951,52 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	})));
 	const { common: usualTokens } = splitTokens(tokenNames, rowSize);
 	const inGrid = (place: (index: number) => number): string[][] => range(rowSize).map(at => tokenNames.filter((_, index) => place(index) === at));
-	const gatherInRow = raw('gather token in row', [...tokenRows, gathering, ...everyToken], inGrid(index => index % rowSize).map((names, column): Rule => {
-		return { input: [tokenRows, [gathering], tokensOf(names)], actions: [[2, remove], [0, placeColumn[column]!]] };
+	const otherToken: Lookup = { name: 'other token', shifts: [{ by: otherTokens.get(tokenNames[0]!)! - token(tokenNames[0]!), ranges: [[token(tokenNames[0]!), token(tokenNames.at(-1)!)]] }] };
+	const everyOther = otherTokens.values().toArray();
+	const markOthers = raw('mark every other token', [...everyToken, ...everyOther], [{ back: [everyToken], input: [everyToken], actions: [[0, otherToken]] }]);
+	const removeTokens = raw('remove gathered tokens', [gathering, ...everyToken, ...everyOther], range(GATHERED_PER_TRIP).toReversed().map((last): Rule => {
+		const batch = range(last + 1).map(index => (index % 2 === 0 ? everyToken : everyOther));
+		return { input: [[gathering], ...batch], actions: batch.map((_, index): [number, Lookup] => [index + 1, remove]).toReversed() };
 	}));
-	const gatherOne = raw('gather token', [gathering, ...everyToken, textEnd], [
-		...usualTokens.map((name): Rule => {
-			const index = tokenNames.indexOf(name);
-			return {
-				input: [[gathering], [token(name)]],
-				actions: [
-					[0, placeRow[Math.floor(index / rowSize)]!],
-					[0, placeColumn[index % rowSize]!],
-					[2, remove],
-					...(name === 'eof' ? [[1, remove]] satisfies Rule['actions'] : []),
-				],
-			};
-		}),
-		...inGrid(index => Math.floor(index / rowSize)).filter(names => names.length > 0).map((names, row): Rule => {
-			return { input: [[gathering], tokensOf(names)], actions: [[0, placeRow[row]!], [0, gatherInRow]] };
-		}),
-	]);
-	const checkGathered = raw('check gathered', [boot, gathering, beside], [
-		{ input: [[boot], [gathering]], actions: [] },
-		{ input: [[boot]], actions: [[0, finishGathering]] },
-	]);
-	// each token goes in front of the gathering point, which moves that to where the glyph beside it was
-	let gather = raw('gather tokens', [boot, gathering, beside], [{
-		input: [[boot], [gathering], ...range(GATHERED_PER_TRIP - 1).map(() => [beside])],
-		actions: [...range(GATHERED_PER_TRIP).map((index): [number, Lookup] => [index + 1, gatherOne]), [0, checkGathered]],
+	// Each trip to a token is slow, so a few of them stay where they are until one trip removes them all. HarfBuzz only
+	// has to look at the first two tokens to find the rule, so the later ones do not see the tokens between those.
+	const gatherNth = range(GATHERED_PER_TRIP).map((nth) => {
+		const own = nth % 2 === 0 ? tokens : otherTokens;
+		const passed = [[], [everyToken], [everyToken], [everyOther]][nth]!;
+		// the same glyphs can only have other classes if some are input and the others are not
+		const after = (first: GlyphSet, names: string[]): Pick<Rule, 'input' | 'ahead'> => {
+			const set = names.map(name => own.get(name)!);
+			return nth < 2 ? { input: [first], ahead: [...passed, set] } : { input: [first, ...passed], ahead: [set] };
+		};
+		const sees = nth < 2 ? [...everyToken, ...everyOther] : own.values().toArray();
+		const gatherInRow = raw(`gather token ${nth} in row`, [...tokenRows, ...sees], inGrid(index => index % rowSize).map((names, column): Rule => {
+			return { ...after(tokenRows, names), actions: [[0, placeColumn[column]!]] };
+		}));
+		return raw(`gather token ${nth}`, [gathering, ...sees, textEnd], [
+			{ ...after([gathering], ['eof']), actions: [[0, removeTokens], [0, finishTokens]] },
+			...usualTokens.filter(name => name !== 'eof').map((name): Rule => {
+				const index = tokenNames.indexOf(name);
+				return { ...after([gathering], [name]), actions: [[0, placeRow[Math.floor(index / rowSize)]!], [0, placeColumn[index % rowSize]!]] };
+			}),
+			...inGrid(index => Math.floor(index / rowSize)).filter(names => names.length > 0).map((names, row): Rule => {
+				return { ...after([gathering], names), actions: [[0, placeRow[row]!], [0, gatherInRow]] };
+			}),
+		]);
+	});
+	const gatherMany = raw('gather many tokens', [gathering], [{
+		input: [[gathering]],
+		actions: range(TRIPS_AT_ONCE).flatMap((trip): Rule['actions'] => [...gatherNth, removeTokens].map((lookup, index) => [(trip * GATHERED_PER_TRIP) + index, lookup])),
 	}]);
+	// this also sees the last token in the text, but the gathering point is in front of that until everything is gathered
+	const checkGathered = raw('check gathered', [boot, gathering, eof], [{ input: [[boot], [eof]], actions: [[0, finishGathering]] }]);
+	let gather = raw('gather tokens', [boot, gathering, eof], [{ input: [[boot], [gathering]], actions: [[1, gatherMany], [0, checkGathered]] }]);
 	for (const level of range(2)) {
 		const inner = gather;
 		gather = raw(`gather tokens ${level}`, [boot], [{ input: [[boot]], actions: range(16).map(() => [0, inner]) }]);
 	}
+	gather = raw('gather all tokens', [boot, padding.seed], [padding.rule, { input: [[boot]], actions: [[0, gather]] }]);
 	const placePoints = replace('points', [
+		[padding.glyph, []],
 		...depths.flatMap((depth): [number, number[]][] => [
 			...tokensOf(startingWith(`while${depth}`)).map((glyph): [number, number[]] => [glyph, [pointsOff[depth]!, glyph]]),
 			[token(entrances[depth]!), [pointsOff[depth]!]],
@@ -3979,7 +4019,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		mainDepths: MAIN_DEPTH,
 		pointsOff,
 		gathered,
-		finished: startIdle,
+		finished: [textPadding.seed, startIdle],
 		finishedWithoutStrings: startDone,
 		line: fastLine,
 		newline: pendingNewline,
@@ -3987,6 +4027,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		textEnd,
 		trailingSpace: variantOf('comment', ' '),
 		references,
+		padding,
 	});
 
 	// The machine only knows the tokens that statements were joined from, so it gets those back. The fast tier is done with them.
@@ -4105,7 +4146,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		{ input: [[startCopying], [beginCopy]], actions: [[1, markNearby]] },
 	]);
 	const copySteps = [beginString, ...range(2).flatMap(() => [nextNearby, ...copyNearby])];
-	const fillStrings = context('fill in strings', [{ input: [starts], actions: inOrder([...copySteps, ...copySteps]) }]);
+	const fillStrings = raw('fill in strings', starts, [{ input: [starts], actions: inOrder([...copySteps, ...copySteps]) }]);
+	const fillPadded = raw('fill in strings with padding', [textPadding.seed, ...starts, startDone], [
+		{ ...textPadding.rule, ahead: [starts] },
+		...fillStrings.rules!,
+	]);
 
 	// ---- output layout ----------------------------------------------------------------------------------------------
 
@@ -4129,21 +4174,24 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		const width = TAB_WIDTH - (column % TAB_WIDTH);
 		return replace(`tab from ${column}`, [[uncountedTab, [...before, tabMarks[width - 1]!, columnAt[column + width]!]]]);
 	};
+	const drawnBefore = [...printedCharacters, pendingTab];
+	const firstColumn = replace('first column', [[uncounted, [columnAt[1]!]]]);
 	const layOut = [
 		context('count columns', [
 			...widths.map((width): Rule => {
-				return { back: [[columnAt[width]!]], input: [[uncountedTab]], actions: [[0, width < PAGE_WIDTH ? tabFrom(width) : tabFrom(0, [pendingWrap])]] };
+				return { back: [drawnBefore, [columnAt[width]!]], input: [[uncountedTab]], actions: [[0, width < PAGE_WIDTH ? tabFrom(width) : tabFrom(0, [pendingWrap])]] };
 			}),
 			{ input: [[uncountedTab]], actions: [[0, tabFrom(0)]] },
+			{ back: [[pendingNewline]], input: [[uncounted]], actions: [[0, firstColumn]] },
 			...widths.map((width): Rule => {
 				return {
-					back: [[columnAt[width]!]],
+					back: [drawnBefore, [columnAt[width]!]],
 					input: [[uncounted]],
 					actions: [[0, replace(`column ${width}`, [[uncounted, width < PAGE_WIDTH ? [columnAt[width + 1]!] : [pendingWrap, columnAt[1]!]]])]],
 				};
 			}),
-			{ input: [[uncounted]], actions: [[0, replace('first column', [[uncounted, [columnAt[1]!]]])]] },
-		], [uncounted, uncountedTab, rowEnd, ...columnAt]),
+			{ input: [[uncounted]], actions: [[0, firstColumn]] },
+		]),
 		context('widths of tabs', tabWidths.map((width, index) => {
 			const settleTab = replace(`tab of ${width}`, [[pendingTab, [pendingTabs[index]!]]]);
 			return { back: [columnAt, [tabMarks[index]!]], input: [[pendingTab]], actions: [[0, settleTab]] };
@@ -4166,7 +4214,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 	]);
 
 	/** What filling in strings still needs once the program has finished. */
-	const kept = new Set([startIdle, startDone, line, ...references, ...textStarts, textEnd]);
+	const kept = new Set([textPadding.seed, startIdle, startDone, line, ...references, ...textStarts, textEnd]);
 	const topLevel = [
 		start,
 		stringsAndComments,
@@ -4194,6 +4242,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		joinItems,
 		padBlocks,
 		padUntil,
+		markOthers,
 		gather,
 		placePoints,
 		...fast.lookups,
@@ -4207,7 +4256,7 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		markResumes,
 		padFunctions,
 		addSpares,
-		replace('memory', [[gathered, [startIdle, pendingNewline, ...machine.initial()]]]),
+		replace('memory', [[gathered, [usedSeed, textPadding.seed, startIdle, pendingNewline, ...machine.initial()]]]),
 		checkProblems,
 		...declareFrom(0),
 		declareB,
@@ -4215,10 +4264,11 @@ export function buildLua(baseGlyphs: number, characters: Map<string, number>): P
 		declareArrays,
 		machine.proc('first token', [{ at: { REGION: move }, call: [next] }]),
 		// each pass needs a lookup of its own, because a lookup only runs once however often it is listed
-		...RUN_PASSES.flatMap(([passes, ticks]) => range(passes).flatMap(() => [{ ...commit }, { ...run(ticks) }])),
+		...RUN_PASSES.flatMap(([passes, ticks]) => range(passes).flatMap(() => [{ ...commit }, { ...paddedRun(ticks) }])),
 		machine.proc('stop', [{ when: { MODE: running }, call: [raise('steps')] }]),
 		replace('forget machine', [...[...machine.marks].filter(glyph => !kept.has(glyph)).map((glyph): [number, number[]] => [glyph, []]), [fastLine, [line]]]),
-		...range(TEXT_PASSES).map(() => {
+		...range(PADDED_TEXT_PASSES).flatMap(() => [{ ...fillPadded }, { ...textPadding.remove }]),
+		...range(TEXT_PASSES - PADDED_TEXT_PASSES).map(() => {
 			return { ...fillStrings };
 		}),
 		markRows,
