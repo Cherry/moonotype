@@ -25,7 +25,7 @@ It can also run a maze in three dimensions:
 
 That is one line of Lua that casts 20 rays, and you walk by typing `w`, `a`, `s` and `d` into a string at the start of it. There is also a game of snake, a calculator for Rust, and an interpreter for another language, which makes it a font that runs a program that runs a program.
 
-Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (445 KiB).
+Try it at [moonotype.jross.dev](https://moonotype.jross.dev), or [download the font](https://github.com/Cherry/moonotype/releases/latest/download/moonotype.woff2) (452 KiB).
 
 ## Using it
 
@@ -92,15 +92,15 @@ What counts as work depends on the version. Newer ones, from Chromium's main bra
 
 | Program | Line length | Needs, HarfBuzz 15.0 | Needs, Chromium main |
 | --- | --- | --- | --- |
-| squares of 1 to 5 | 30 | 30 or less | 3 |
-| FizzBuzz to 15 | 135 | 135 or less | 12 |
-| Fibonacci below 1,000 | 62 | 62 or less | 6 |
-| primes up to 20 | 105 | 105 or less | 13 |
-| factorial of 10, recursive | 81 | 81 or less | 8 |
-| sorting 5 numbers | 147 | 147 or less | 13 |
-| Collatz steps from 27 (111 of them) | 86 | 86 or less | 16 |
+| squares of 1 to 5 | 30 | 30 or less | 2 |
+| FizzBuzz to 15 | 135 | 135 or less | 10 |
+| Fibonacci below 1,000 | 62 | 62 or less | 4 |
+| primes up to 20 | 105 | 105 or less | 9 |
+| factorial of 10, recursive | 81 | 81 or less | 6 |
+| sorting 5 numbers | 147 | 147 or less | 10 |
+| Collatz steps from 27 (111 of them) | 86 | 86 or less | 12 |
 
-None of these need extra spaces. All of them run in the fast tier, which is described below. Without it they would need about 4 to 12 times as much, and some of them extra spaces.
+None of these need extra spaces. All of them run in the fast tier, which is described below. Without it they would need about 3 to 14 times as much, and some of them extra spaces.
 
 `node scripts/fuel.ts` has these programs and prints the table. `node scripts/profile.ts "<program>"` measures a program with the newer rules and shows which lookups cost the most. Names of one letter are cheaper than longer ones.
 
@@ -114,24 +114,24 @@ When fuel runs out, the drawn program occasionally loses a word, because HarfBuz
 
 | Program | Fuel, Moonotype | Fuel, Ferristype | Time, Moonotype | Time, Ferristype |
 | --- | --- | --- | --- | --- |
-| squares of 1 to 5 | **2.0** | 2.4 | **258 µs** | 263 µs |
-| FizzBuzz to 15 | **11.9** | 12.7 | **726 µs** | 773 µs |
-| Fibonacci below 1,000 | **5.1** | 7.7 | **583 µs** | 658 µs |
-| primes up to 20 | **12.1** | 23.5 | **1,054 µs** | 1,184 µs |
-| factorial of 10, recursive | **7.9** | 11.5 | 627 µs | **586 µs** |
-| sorting 5 numbers | **12.7** | 21.9 | **880 µs** | 976 µs |
-| Collatz from 27 | **15.8** | 35.6 | **1,312 µs** | 2,262 µs |
-| sum of digits | **6.7** | 8.5 | 644 µs | **603 µs** |
-| greatest common divisor, recursive | **13.6** | 15.2 | 961 µs | **848 µs** |
-| ninth Fibonacci number, recursive | **60.2** | 88.9 | **2,663 µs** | 2,792 µs |
-| 7 to the power of 77, modulo 1,009 | **21.0** | 21.7 | 1,466 µs | **1,438 µs** |
-| numbers with six digits | **12.0** | 12.1 | 952 µs | **777 µs** |
-| conditions with `and` and `or` | **17.3** | 24.0 | 1,280 µs | **1,218 µs** |
-| Pythagorean triples below 14 | **121.8** | 368.1 | **9,377 µs** | 12,872 µs |
-| squares of odd numbers below 60 | **18.9** | 33.3 | **1,656 µs** | 1,837 µs |
-| no loops | **4.9** | 7.2 | **481 µs** | 508 µs |
+| squares of 1 to 5 | **1.4** | 2.4 | **258 µs** | 263 µs |
+| FizzBuzz to 15 | **9.3** | 12.7 | **726 µs** | 773 µs |
+| Fibonacci below 1,000 | **3.4** | 7.7 | **583 µs** | 658 µs |
+| primes up to 20 | **8.5** | 23.5 | **1,054 µs** | 1,184 µs |
+| factorial of 10, recursive | **5.8** | 11.5 | 627 µs | **586 µs** |
+| sorting 5 numbers | **9.4** | 21.9 | **880 µs** | 976 µs |
+| Collatz from 27 | **11.3** | 35.6 | **1,312 µs** | 2,262 µs |
+| sum of digits | **4.9** | 8.5 | 644 µs | **603 µs** |
+| greatest common divisor, recursive | **10.0** | 15.2 | 961 µs | **848 µs** |
+| ninth Fibonacci number, recursive | **39.0** | 88.9 | **2,663 µs** | 2,792 µs |
+| 7 to the power of 77, modulo 1,009 | **15.0** | 21.7 | 1,466 µs | **1,438 µs** |
+| numbers with six digits | **9.5** | 12.1 | 952 µs | **777 µs** |
+| conditions with `and` and `or` | **12.6** | 24.0 | 1,280 µs | **1,218 µs** |
+| Pythagorean triples below 14 | **86.3** | 368.1 | **9,377 µs** | 12,872 µs |
+| squares of odd numbers below 60 | **13.8** | 33.3 | **1,656 µs** | 1,837 µs |
+| no loops | **3.6** | 7.2 | **481 µs** | 508 µs |
 
-Fuel is how many characters' worth of operations the program needs with HarfBuzz from Chromium's main branch, before rounding up. Time is how long HarfBuzz takes to shape the line, as the best of 14 runs that took turns on one computer in December 2026. Moonotype is the smaller download by a little, at 445 KiB against 449 KiB. These are all programs for the fast tier, so they say nothing about how the two compare on others.
+Fuel is how many characters' worth of operations the program needs with HarfBuzz from Chromium's main branch, before rounding up. Time is how long HarfBuzz takes to shape the line, as the best of 14 runs that took turns on one computer in December 2026, before Moonotype last got faster. The downloads are about as large, at 452 KiB for Moonotype and 449 KiB for Ferristype. These are all programs for the fast tier, so they say nothing about how the two compare on others.
 
 Moonotype runs Rust too, as long as it is one `println!` with some arithmetic in it.
 

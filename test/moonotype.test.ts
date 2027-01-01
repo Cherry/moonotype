@@ -288,11 +288,22 @@ describe('limits', () => {
 		expect(run(`for i=1,${count} do print(i) end`, 8000)).toMatchObject({ output: `${numbers.join('\n')}\n` });
 	});
 
+	// tokens are gathered in groups, and the last one can be anywhere in a group
+	it.each([11, 12, 13, 14, 23, 24, 25, 26])('runs %i statements with several tokens each', (count) => {
+		expect(run('print(1, 2) '.repeat(count), 3000)).toEqual({ source: expect.any(String), output: '1 2\n'.repeat(count) });
+	});
+
 	it('finishes every program on the website within the budget that Chrome gives its line', async () => {
 		const measure = await loadMeter(font);
 		const programs = websitePrograms();
 		expect(programs.length).toBeGreaterThan(5);
 		expect(programs.filter(program => measure(program).length > program.length)).toEqual([]);
+	});
+
+	// HarfBuzz skips passes that have nothing to do, unless a glyph that programs use gets a number in the same block
+	it('needs little fuel for spaces that it does not use', async () => {
+		const measure = await loadMeter(font);
+		expect(measure('for i=1,5 do print(i, i*i) end'.padEnd(1500)).length).toBeLessThanOrEqual(16);
 	});
 
 	// these only stay this low if the fast tier runs the whole program

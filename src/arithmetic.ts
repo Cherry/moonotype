@@ -71,7 +71,7 @@ export function createTools(machine: Machine) {
 	const become = (name: string, from: number, to: number): Lookup => replace(name, [[from, [to]]]);
 	const see = (name: string, filter: GlyphSet, ...sections: Rule[][]): Lookup => {
 		const filled = sections.filter(rules => rules.length > 0);
-		return { name, filter, sections: filled, rules: filled.flat() };
+		return { name, filter, isFar: true, sections: filled, rules: filled.flat() };
 	};
 	/** For lookups that call something that needs to call them. */
 	const fill = (lookup: Lookup, ...sections: Rule[][]): void => {
@@ -256,13 +256,13 @@ export function buildArithmetic(tools: Tools, variables: string[], strings: stri
 	/** Carries, and goes back to one glyph if that is enough. */
 	const carries = lower.map((index): [number, Lookup] => [index + 1, carry]);
 	const normalize = see('normalize', seesDigits(...accDigits), [
+		// a lot of results have nothing to carry
+		{ input: [accBig, ...lower.map(index => digits(ACC!, index, isDigit)), accDigits[top]!], actions: [[0, isItSmall]] },
 		// numbers with a digit like this stay too large for one glyph whatever is carried to it
 		...lower.slice(1).map((index): Rule => {
 			const input = accDigits.map((all, other) => (other === index ? digits(ACC!, index, value => value >= 12 && value < HUNDRED - 2) : all));
 			return { input: [accBig, ...input.slice(0, -1), digits(ACC!, top, value => Math.abs(value) < HUNDRED - 2)], actions: carries };
 		}),
-		// a lot of results have nothing to carry
-		{ input: [accBig, ...lower.map(index => digits(ACC!, index, isDigit)), accDigits[top]!], actions: [[0, isItSmall]] },
 		{ input: [accBig, ...accDigits], actions: [...carries, [0, isItSmall]] },
 	]);
 	/** Rules that set a digit to another one. Most numbers do not need all of their digits, so many of these are zero already. */

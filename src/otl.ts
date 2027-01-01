@@ -37,6 +37,8 @@ export interface Lookup {
 	backwards?: { replace: Map<number, number>; ahead: GlyphSet; };
 	/** When set, the lookup sees only these mark glyphs and skips everything else. */
 	filter?: GlyphSet;
+	/** What its rules look for is far away, so moving there and back costs more than it saves. */
+	isFar?: boolean;
 	/** Whether a lookup with a filter also sees every glyph that is not a mark. */
 	seesText?: boolean;
 }
@@ -417,11 +419,26 @@ function likeliestFirst(entries: Entry[], oddsOf: (id: number) => number): Entry
 	return ordered;
 }
 
+/** More than any glyph. */
+const AHEAD = 65536;
+const setsAhead = new WeakMap<GlyphSet, GlyphSet>();
+/** Rules whose lookahead has glyphs of its own, so that it can have other classes than the same glyphs in the input. */
+const setAhead = (rule: Rule): Rule => {
+	return {
+		...rule,
+		ahead: rule.ahead?.map((set) => {
+			const found = setsAhead.get(set) ?? set.map(glyph => glyph + AHEAD);
+			setsAhead.set(set, found);
+			return found;
+		}),
+	};
+};
+
 /**
  * Packs many rules into one class-based subtable. Overlapping glyph sets are split into disjoint classes first, so a
  * rule becomes one entry per combination. Returns undefined when that expansion is too big to be worth it.
  */
-function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds): Uint8Array | undefined {
+function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds, isFar = false, isApart = false): Uint8Array | undefined {
 	const sequenceOf = ({ back = [], input, ahead = [] }: Rule): GlyphSet[] => [...back, ...input, ...ahead];
 	const sets = [...new Set(rules.flatMap(rule => sequenceOf(rule)))];
 	// which sets a glyph is in, as a number for each combination, because joining lists of them took most of the build
@@ -476,7 +493,7 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 			}
 		};
 		if (isChained) {
-			const inputEnd = Math.min(ids.length, Math.max(rule.input.length - 1, minInput));
+			const inputEnd = isApart ? rule.input.length - 1 : Math.min(ids.length, Math.max(rule.input.length - 1, minInput));
 			bytes.u16(back.length);
 			writeClasses(back);
 			bytes.u16(inputEnd + 1);
@@ -496,9 +513,11 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 		const table = new Table();
 		table.bytes.u16(2);
 		table.offset(coverage(rules.flatMap(rule => rule.input[0]!)));
-		const classBytes = classDef(classes);
+		const classBytes = classDef(new Map(classes.entries().filter(([glyph]) => glyph < AHEAD)));
 		table.offset(classBytes);
-		if (isChained) {
+		if (isApart) {
+			table.offset(classBytes).offset(classDef(new Map(classes.entries().filter(([glyph]) => glyph >= AHEAD).map(([glyph, id]) => [glyph - AHEAD, id]))));
+		} else if (isChained) {
 			table.offset(classBytes).offset(classBytes);
 		}
 		table.bytes.u16(alike.length + 1);
@@ -520,7 +539,7 @@ function classSubtable(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds
 				return undefined;
 			}
 			// it can only skip runs, or the whole list, if the second glyph is part of the input
-			const minInput = odds && ordered.length > MIN_SKIPPED_RULES ? 1 : 0;
+			const minInput = odds && !isFar && ordered.length > MIN_SKIPPED_RULES ? 1 : 0;
 			ruleSet.bytes.u16(ordered.length);
 			for (const entry of ordered) {
 				ruleSet.offset(write(entry, minInput));
@@ -546,17 +565,25 @@ interface Encoded {
  * moves to the end of the input after a match, and that movement is what programs spend most of their budget on.
  */
 function readAhead(rule: Rule): Rule {
+	if (rule.ahead) {
+		return rule;
+	}
 	const used = Math.max(0, ...rule.actions.map(([position]) => position)) + 1;
-	return { ...rule, input: rule.input.slice(0, used), ahead: [...rule.input.slice(used), ...(rule.ahead ?? [])] };
+	return { ...rule, input: rule.input.slice(0, used), ahead: rule.input.slice(used) };
 }
 
-function encodeRules(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds): Uint8Array[] {
+function encodeRules(rules: Rule[], isChained: boolean, indexOf: IndexOf, odds?: Odds, isFar?: boolean): Uint8Array[] {
 	const single = isChained ? chainSubtable : contextSubtable;
 	const pack = (part: Rule[]): Uint8Array | undefined => {
 		if (part.length === 1) {
 			return single(part[0]!, indexOf);
 		}
-		return classSubtable(part, isChained, indexOf, odds);
+		const packed = classSubtable(part, isChained, indexOf, odds, isFar);
+		// rules that can match the same glyphs have to keep their order, and these classes only show that for rules of one length
+		if (packed || !isChained || part.some(({ input }) => input.length !== part[0]!.input.length)) {
+			return packed;
+		}
+		return classSubtable(part.map(rule => setAhead(rule)), isChained, indexOf, odds && (glyph => odds(glyph % AHEAD)), isFar, true);
 	};
 	// One broad rule can keep a whole list from packing. HarfBuzz searches the line again for each subtable, so each one
 	// takes as many of the rules that are left as it can.
@@ -695,9 +722,10 @@ export function buildGsub(topLevel: Lookup[], feature: string, opcodes: Opcodes,
 			// a lookup without a filter is part of the lexer, where the end of a match decides what is lexed next
 			const isCalled = !topLevel.includes(lookup);
 			const sections = (lookup.sections ?? [lookup.rules]).map(rules => (lookup.filter ? rules.map(rule => readAhead(rule)) : rules));
-			// a lookup can only have one type of subtable
-			const isChained = sections.flat().some(rule => rule.back?.length || rule.ahead?.length);
-			shared = { type: isChained ? 6 : 5, subtables: sections.flatMap(rules => encodeRules(rules, isChained, indexOf, isCalled ? odds : undefined)) };
+			// A lookup can only have one type of subtable. HarfBuzz does not charge the chained one for the distance to the end of
+			// the match in a pass with padding.
+			const isChained = sections.flat().some(rule => rule.back?.length || rule.ahead?.length || rule.input.length > 1);
+			shared = { type: isChained ? 6 : 5, subtables: sections.flatMap(rules => encodeRules(rules, isChained, indexOf, isCalled ? odds : undefined, lookup.isFar)) };
 			encodedRules.set(lookup.rules, shared);
 		}
 		return shared;

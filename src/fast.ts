@@ -44,7 +44,7 @@ import {
 
 import type { Value } from './arithmetic.ts';
 import type { Instruction, ItemInstruction } from './fuse.ts';
-import type { Machine } from './machine.ts';
+import type { Machine, Padding } from './machine.ts';
 import type { GlyphSet, Lookup, Rule } from './otl.ts';
 
 /** How many variables have glyphs here. */
@@ -247,7 +247,7 @@ export interface Surroundings {
 	pointsOff: number[];
 	/** What is at the start of the line before and after this runs. */
 	gathered: number;
-	finished: number;
+	finished: number[];
 	finishedWithoutStrings: number;
 	/** What goes at the end of the output. */
 	line: number;
@@ -256,10 +256,11 @@ export interface Surroundings {
 	textEnd: number;
 	trailingSpace: number;
 	references: number[];
+	padding: Padding;
 }
 
 export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; starts: number[]; } {
-	const { machine, names, tokens, token, instructions, items, depths, mainDepths, pointsOff, gathered, finished, finishedWithoutStrings, line, newline, characters, textEnd, trailingSpace, references } = surroundings;
+	const { machine, names, tokens, token, instructions, items, depths, mainDepths, pointsOff, gathered, finished, finishedWithoutStrings, line, newline, characters, textEnd, trailingSpace, references, padding } = surroundings;
 	const tools = createTools(machine);
 	const { mark, replace, become, see, fill, inOrder, once, shared } = tools;
 	const slots = range(SLOTS);
@@ -287,18 +288,26 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	/** How many rounds are left after this one, right after the end of each loop. Loops that are not running have none. */
 	const [low, high] = ['low', 'high'].map(part => range(COUNTER_BASE).map(value => mark(`${part} rounds=${value}`))) as [number[], number[]];
 	const [idleLow, idleHigh] = [mark('low rounds=idle'), mark('high rounds=idle')];
-	const isRunning = mark('state=running');
-	const [isStarting, isFailed, isDone] = ['starting', 'failed', 'done'].map(name => mark(`state=${name}`)) as [number, number, number];
+	const [isFailed, isDone] = ['failed', 'done'].map(name => mark(`state=${name}`)) as [number, number];
+	/**
+	 * The state is far from ROOT, so nothing changes it when the program goes on. Both of them take turns between two phases
+	 * instead, and a state that ROOT has already acted on is in the other phase.
+	 */
+	const roots = [mark('root'), mark('root, other phase')];
+	const inPhases = (name: string): number[] => roots.map((_, phase) => mark(`state=${name}, phase ${phase}`));
+	const [running, toStart] = [inPhases('running'), inPhases('starting')];
 	/** Which loop to go back to the start of. */
-	const toLoop = depths.map(depth => mark(`state=loop ${depth}`));
+	const toLoop = depths.map(depth => inPhases(`loop ${depth}`));
 	/** Which function to go to, and which call to go on after. */
 	const functions = slots.map(String);
 	const sites = range(SITES);
-	const [toCall, toReturn] = [functions.map(name => mark(`state=call ${name}`)), sites.map(site => mark(`state=return ${site}`))];
+	const [toCall, toReturn] = [functions.map(name => inPhases(`call ${name}`)), sites.map(site => inPhases(`return ${site}`))];
 	/** For long programs, which leave everything and go on from a token at times. */
-	const [toYield, yielding] = [mark('state=yielded'), mark('going on from here')];
-	const pending = [isStarting, ...toLoop, ...toCall, ...toReturn, toYield];
-	const states = [isRunning, isFailed, isDone, ...pending];
+	const [toYield, yielding] = [inPhases('yielded'), mark('going on from here')];
+	const pending = [toStart, ...toLoop, ...toCall, ...toReturn, toYield];
+	const unfinished = [running, ...pending].flat();
+	const states = [...unfinished, isFailed, isDone];
+	const setState = (name: string, state: number[]): Lookup => replace(`to ${name}`, [running, ...pending].flatMap(from => from.map((glyph, phase): [number, number[]] => [glyph, [state[1 - phase]!]])));
 	/** How many cells of the stack are in use. The place that a function was called from is on top of what it has to put back. */
 	const [siteMarks, poppedSites] = ['stack', 'popped'].map(name => sites.map(site => mark(`${name}=site ${site}`))) as [number[], number[]];
 	const [stateWall, stackTop, stackWall, farEnd] = [mark('wall after state'), mark('top of stack'), mark('wall after stack'), mark('far end of stack')];
@@ -311,7 +320,6 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const arrays = ITEMS.keys().toArray();
 	const [unusedSizes, arrayWalls] = ['size', 'wall after'].map(word => arrays.map(index => mark(`${word} ${ITEMS[index]!}`))) as [number[], number[]];
 	const sizes = arrays.map(index => range(ARRAY_SIZE + 1).map(count => mark(`size ${ITEMS[index]!}=${count}`)));
-	const running = [isRunning];
 
 	// ---- tokens -----------------------------------------------------------------------------------------------------
 
@@ -562,10 +570,10 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 
 	/** Tokens that only matter to what is before or after them. Nothing stops at them. */
 	const isSilent = (name: string): boolean => !name.includes(' with ') && /^(?:if\d|while\d|local|set\d+|grow id\d+|grown .*|;|closed .*|end\d|group\)|text\)|each \)|of id\d+|target,|first id\d+|for\d id\d+|param.*|return(?: .*)?|was .*|repeat\d|do\d|until\d|item (?:sum )?id\d+|set (?:item |item sum |index )id\d+)$/.test(name);
-	const [root, end] = [mark('root'), token('eof')];
+	const end = token('eof');
 	/** Loops that cannot start any more, because something went wrong. */
 	const deadPoints = depths.map(depth => mark(`dead point ${depth}`));
-	const places = [...glyphsOf(runnable), ...pointsOff, ...everyEnd, root];
+	const places = [...glyphsOf(runnable), ...pointsOff, ...everyEnd, ...roots];
 	const code = [...glyphsOf(runnable.filter(name => !isSilent(name))), ...pointsOff, ...everyEnd];
 	const chain = see('chain', code);
 	/** Goes on with the token after this place. */
@@ -578,7 +586,7 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const giveUp = see('give up', [], [{
 		input: [places],
 		actions: [
-			[0, see('fail', states, [{ input: [places, running], actions: [[1, become('fail', isRunning, isFailed)]] }])],
+			[0, see('fail', states, [{ input: [places, unfinished], actions: [[1, replace('fail', unfinished.map(glyph => [glyph, [isFailed]]))]] }])],
 			[0, see('stop every loop', [...everyActive, end], depths.toReversed().map((depth): Rule => {
 				const all = range(depth + 1, 1);
 				return { input: [places, ...all.map(() => everyActive)], actions: all.toReversed().map(index => [index, turnOff]) };
@@ -1319,20 +1327,19 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const doneWithIndex = see('done with index', accAny, [{ input: [places, accSmall], actions: [[1, makeIdle]] }, { input: [places], actions: [[0, giveUp]] }]);
 
 	const [functionEnd, defines] = [glyphsOf(['endfunction']), glyphsOf([...namesLike(/^define/), ...joinedDefines.flat()])];
-	const setState = (name: string, states_: number): Lookup => become(`to ${name}`, isRunning, states_);
 	const pauseHere = see('pause loops', [...everyActive, ...functionEnd, end], [4, 3, 2, 1].map((count): Rule => {
 		return { input: [places, ...range(count).map(() => everyActive)], actions: range(count).map(index => [index + 1, pause]) };
 	}));
 	const openSite = sites.map(site => replace(`open cell for site ${site}`, stackTops.map(top_ => [top_, [top_, siteMarks[site]!]])));
 	const jumpRules = functions.flatMap((name, index) => sites.map((site): Rule => {
 		return {
-			input: [glyphsOf([jumpsTo[index]![site]!]), running, stackTops, [idleStack]],
+			input: [glyphsOf([jumpsTo[index]![site]!]), unfinished, stackTops, [idleStack]],
 			actions: [[3, takeIdle], [2, openSite[site]!], [1, setState(`call ${name}`, toCall[index]!)], [2, fetchCells]],
 		};
 	}));
 	const holdingRules = functions.flatMap((name, index) => sites.map((site): Rule => {
 		return {
-			input: [glyphsOf([holdingJumps[index]![site]!]), cells([WAITING!], kept), running, stackTops, [idleStack], [idleStack]],
+			input: [glyphsOf([holdingJumps[index]![site]!]), cells([WAITING!], kept), unfinished, stackTops, [idleStack], [idleStack]],
 			actions: [
 				[5, takeIdle],
 				[4, takeIdle],
@@ -1346,12 +1353,12 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		};
 	}));
 	const [plainJumps, allHolding] = [glyphsOf(jumpsTo.flat()), glyphsOf(holdingJumps.flat())];
-	const jump = see('call', [...running, ...stackTops, idleStack], jumpRules, [{ input: [plainJumps], actions: [[0, giveUp]] }]);
-	const jumpHolding = see('call while something waits', [...waitingAny, ...running, ...stackTops, idleStack], holdingRules, [{ input: [allHolding], actions: [[0, giveUp]] }]);
-	const readSite = see('read site', [...running, ...stackTops, ...poppedSites, ...stacked, stackWall], sites.map((site): Rule => {
-		return { input: [running, stackTops, [poppedSites[site]!]], actions: [[2, freeCell], [0, setState(`return ${site}`, toReturn[site]!)], [1, returnCells]] };
+	const jump = see('call', [...unfinished, ...stackTops, idleStack], jumpRules, [{ input: [plainJumps], actions: [[0, giveUp]] }]);
+	const jumpHolding = see('call while something waits', [...waitingAny, ...unfinished, ...stackTops, idleStack], holdingRules, [{ input: [allHolding], actions: [[0, giveUp]] }]);
+	const readSite = see('read site', [...unfinished, ...stackTops, ...poppedSites, ...stacked, stackWall], sites.map((site): Rule => {
+		return { input: [unfinished, stackTops, [poppedSites[site]!]], actions: [[2, freeCell], [0, setState(`return ${site}`, toReturn[site]!)], [1, returnCells]] };
 	}));
-	const leaveFunction = see('leave function', [...running, ...stacked], [{ input: [places, running, stacked], actions: [[2, toOperand], [1, readSite]] }]);
+	const leaveFunction = see('leave function', [...unfinished, ...stacked], [{ input: [places, unfinished, stacked], actions: [[2, toOperand], [1, readSite]] }]);
 	const everyLoop = [...everyActive, ...pausedAt.flat()];
 	const leaveLoops = see('leave loops of function', [...everyLoop, ...functionEnd], [4, 3, 2, 1].map((count): Rule => {
 		return { input: [places, ...range(count).map(() => everyLoop)], actions: range(count, 1).toReversed().map(index => [index, turnOff]) };
@@ -1380,12 +1387,12 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		}
 	}
 	const callRules: Rule[] = [
-		{ input: [glyphsOf(['yield'])], actions: [[0, see('yield', running, [{ input: [glyphsOf(['yield']), running], actions: [[1, setState('yielded', toYield)], [0, become('go on from here', glyphOf('yield'), yielding)]] }])]] },
+		{ input: [glyphsOf(['yield'])], actions: [[0, see('yield', unfinished, [{ input: [glyphsOf(['yield']), unfinished], actions: [[1, setState('yielded', toYield)], [0, become('go on from here', glyphOf('yield'), yielding)]] }])]] },
 		{ input: [defines], actions: [[0, see('skip function', functionEnd, [{ input: [defines, functionEnd], actions: [[1, goOn]] }])]] },
 		{ input: [plainJumps], actions: [[0, jump]] },
 		{ input: [allHolding], actions: [[0, jumpHolding]] },
-		{ input: [glyphsOf(tailJumps)], actions: inOrder([see('call again', running, functions.map((name, index): Rule => {
-			return { input: [glyphsOf([tailJumps[index]!]), running], actions: [[1, setState(`call ${name}`, toCall[index]!)]] };
+		{ input: [glyphsOf(tailJumps)], actions: inOrder([see('call again', unfinished, functions.map((name, index): Rule => {
+			return { input: [glyphsOf([tailJumps[index]!]), unfinished], actions: [[1, setState(`call ${name}`, toCall[index]!)]] };
 		}))]) },
 		{ input: [glyphsOf(['give'])], actions: inOrder([store(result), leaveFunction]) },
 		{ input: [functionEnd], actions: inOrder([noResult, leaveFunction]) },
@@ -1591,9 +1598,13 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 
 	/** A function that returned from inside a loop is not running any more. */
 	const goOnIfRunning = see('go on if running', states, [{ input: [places, running], actions: [[0, goOn]] }]);
+	/** Only loops inside functions check for that, so nothing else spends fuel on this. */
+	const setRunning = see('start running', unfinished, [{ input: [places, unfinished], actions: [[1, replace('running', pending.flatMap(state => state.map((glyph, phase): [number, number[]] => [glyph, [running[phase]!]])))]] }]);
 	const loops = depths.map((depth) => {
 		const [point, active] = [[pointsOff[depth]!], activeAt[depth]!];
-		const whileActive = (name: string, actions: Rule['actions']): Lookup => see(`${name} of loop ${depth}`, [...active, end], [{ input: [point, active], actions }]);
+		// the end of a loop that has finished is closer than the end of the program
+		const ownEnds = [...offAt[depth]!, ...active, ...pausedAt[depth]!, end];
+		const whileActive = (name: string, actions: Rule['actions']): Lookup => see(`${name} of loop ${depth}`, ownEnds, [{ input: [point, active], actions }]);
 		const turn = whileActive('round', [[0, goOn]]);
 		const eight = whileActive('8 rounds', [[0, goOn], ...inOrder(range(7).map(() => turn))]);
 		const many = whileActive('64 rounds', inOrder(range(8).map(() => eight)));
@@ -1603,23 +1614,24 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		for (const name of ['third', 'second']) {
 			first = whileActive(`${name} round`, [[0, goOn], [0, first]]);
 		}
-		const setState = become(`to loop ${depth}`, isRunning, toLoop[depth]!);
+		const isInFunction = depth >= mainDepths;
+		const pauseHere = setState(`loop ${depth}`, toLoop[depth]!);
 		const pauseLoops = see(`pause loops from ${depth}`, [...everyActive, end], [4, 3, 2, 1].map((count): Rule => {
 			return { input: [point, ...range(count).map(() => everyActive)], actions: range(count).map(index => [index + 1, pause]) };
 		}));
-		const interrupt = see(`interrupt loop ${depth}`, states, [{ input: [point, running], actions: [[1, setState], [0, pauseLoops]] }]);
-		const after = see(`after loop ${depth}`, [...offAt[depth]!, ...active, ...pausedAt[depth]!, end], [
-			{ input: [point, offAt[depth]!], actions: [[1, depth < mainDepths ? goOn : goOnIfRunning]] },
+		const interrupt = see(`interrupt loop ${depth}`, states, [{ input: [point, unfinished], actions: [[1, pauseHere], [0, pauseLoops]] }]);
+		const after = see(`after loop ${depth}`, ownEnds, [
+			{ input: [point, offAt[depth]!], actions: [[1, isInFunction ? goOnIfRunning : goOn]] },
 			{ input: [point, active], actions: [[0, interrupt]] },
 		]);
-		const drive = inOrder([goOn, first, after]);
+		const drive = inOrder([...(isInFunction ? [setRunning] : []), goOn, first, after]);
 		const enter = see(`enter loop ${depth}`, [...offAt[depth]!, ...active, ...pausedAt[depth]!], [
 			{ input: [point, offAt[depth]!], actions: [[1, activate], ...drive] },
 			// loops that count have set that together with their counter
 			{ input: [point, active], actions: drive },
 		]);
 		const again = see(`enter loop ${depth} again`, pausedAt[depth]!, [{ input: [point, pausedAt[depth]!], actions: [[1, activate], ...drive] }]);
-		return { point, enter, again, setState };
+		return { point, enter, again, pauseHere };
 	});
 
 	const rounds = [...low, ...high];
@@ -1640,7 +1652,7 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		]);
 	})) as [Lookup[], Lookup[]];
 	const endRules = depths.flatMap((depth) => {
-		const goBack = see(`back to loop ${depth}`, states, [{ input: [pausedAt[depth]!, running], actions: [[1, loops[depth]!.setState]] }]);
+		const goBack = see(`back to loop ${depth}`, states, [{ input: [pausedAt[depth]!, unfinished], actions: [[1, loops[depth]!.pauseHere]] }]);
 		const [others, plain] = [true, false].map(counts => endsAt[depth]!.filter(loop => isCounting(loop) === counts)) as [typeof ends, typeof ends];
 		const whileRules: Rule[] = [{ input: [plain.map(({ active }) => active)], actions: [] }, { input: [plain.map(({ paused }) => paused)], actions: [[0, goBack]] }];
 		return [...whileRules, ...slots.flatMap((slot): Rule[] => {
@@ -1704,7 +1716,7 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	// ---- running ----------------------------------------------------------------------------------------------------
 
 	const breaks = glyphsOf(['break loop']);
-	const finishRun = see('finish', states, [{ input: [[end], running], actions: [[1, become('done', isRunning, isDone)]] }]);
+	const finishRun = see('finish', states, [{ input: [[end], unfinished], actions: [[1, replace('done', unfinished.map(glyph => [glyph, [isDone]]))]] }]);
 	const steppable = glyphsOf(straight);
 	fill(
 		chain,
@@ -1731,30 +1743,34 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		],
 	);
 
-	const setRunning = replace('start running', pending.map(glyph => [glyph, [isRunning]]));
-	const goOnAt = (name: string, state: number, glyphs: GlyphSet, then: Lookup): Rule => {
-		return { input: [[root], [state]], actions: [[1, setRunning], [0, see(`find ${name}`, glyphs, [{ input: [[root], glyphs], actions: [[1, then]] }])]] };
-	};
+	const nextPhase = replace('next phase', roots.map((root, phase) => [root, [roots[1 - phase]!]]));
+	/** Goes on from ROOT if the state is new. */
+	const ifNew = (state: number[], then: Lookup): Rule[] => roots.map((root, phase): Rule => {
+		return { input: [[root], [state[phase]!]], actions: inOrder([nextPhase, then]) };
+	});
+	const goOnAt = (name: string, state: number[], glyphs: GlyphSet, then: Lookup): Rule[] => ifNew(state, see(`find ${name}`, glyphs, [{ input: [roots, glyphs], actions: [[1, then]] }]));
 	const parametersEnd = glyphsOf(['param)']);
 	const enterFunction = see('enter function', parametersEnd, [
 		{ input: [glyphsOf(joinedDefines.flat())], actions: [[0, goOn]] },
 		{ input: [defines, parametersEnd], actions: [[1, goOn]] },
 	]);
 	const goToCalls = [
-		goOnAt('yield', toYield, [yielding], see('go on after yield', [], [{ input: [[yielding]], actions: [[0, become('yield again', yielding, glyphOf('yield'))], [0, goOn]] }])),
-		...functions.filter(name => tokens.has(`define${name}`)).map((name, index) => goOnAt(`function ${name}`, toCall[index]!, glyphsOf([`define${name}`, ...joinedDefines[Number(name)]!]), enterFunction)),
-		...sites.map(site => goOnAt(`site ${site}`, toReturn[site]!, glyphsOf([siteTokens[site]!]), goOn)),
+		...goOnAt('yield', toYield, [yielding], see('go on after yield', [], [{ input: [[yielding]], actions: [[0, become('yield again', yielding, glyphOf('yield'))], [0, goOn]] }])),
+		...functions.filter(name => tokens.has(`define${name}`)).flatMap((name, index) => goOnAt(`function ${name}`, toCall[index]!, glyphsOf([`define${name}`, ...joinedDefines[Number(name)]!]), enterFunction)),
+		...sites.flatMap(site => goOnAt(`site ${site}`, toReturn[site]!, glyphsOf([siteTokens[site]!]), goOn)),
 	];
 	/** Lookups cannot go back, so a loop that is not running from its start goes on from ROOT. */
-	const goTo = loops.map(({ again, point }, depth): Rule => {
+	const goTo = loops.flatMap(({ again, point }, depth): Rule[] => {
 		// loops of the same depth before this one are off, so their ends are not in the way
 		const find = see(`find loop ${depth}`, [...point, ...pausedAt[depth]!], range(SAME_DEPTH, 1).map((count): Rule => {
-			return { input: [[root], ...range(count).map(() => point), pausedAt[depth]!], actions: [[count, again]] };
+			return { input: [roots, ...range(count).map(() => point), pausedAt[depth]!], actions: [[count, again]] };
 		}));
-		return { input: [[root], [toLoop[depth]!]], actions: [[1, setRunning], [0, find]] };
+		return ifNew(toLoop[depth]!, find);
 	});
-	const resume = see('resume', [...states, stateWall], [{ input: [[root], [isStarting]], actions: [[1, setRunning], [0, goOn]] }, ...goTo, ...goToCalls]);
-	const whilePending = (name: string, lookups: Lookup[]): Lookup => see(name, states, [{ input: [[root], pending], actions: inOrder(lookups) }]);
+	const resume = see('resume', [...states, stateWall], [...ifNew(toStart, goOn), ...goTo, ...goToCalls]);
+	const whilePending = (name: string, lookups: Lookup[]): Lookup => see(name, states, roots.map((root, phase): Rule => {
+		return { input: [[root], pending.map(state => state[phase]!)], actions: inOrder(lookups) };
+	}));
 	// most programs only need to start, so it takes one look to find out that there is no more to do
 	const times = [8, 64, 512, 4096];
 	const repeats: Lookup[] = [resume];
@@ -1762,7 +1778,6 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		repeats.push(whilePending(`resume ${count} times`, range(8).map(() => repeats.at(-1)!)));
 	}
 	const goOnFrom = repeats.reduceRight<Lookup[]>((after, lookup, index) => [index === 0 ? resume : lookup, ...(after.length > 0 ? [whilePending(`resume more than ${8 ** index}`, after)] : [])], []);
-	const runAll = see('run fast', [root], [{ input: [[root]], actions: inOrder(goOnFrom) }]);
 
 	// ---- before and after -------------------------------------------------------------------------------------------
 
@@ -2479,9 +2494,10 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const arrayMarks = arrays.map(index => mark(`array ${index}`));
 	// a lookup sees either all of the text or none of it, and all of it is in between
 	const roomyEnd = mark('end of text with room');
+	const longSeed = mark('seed for long output');
 	const chooseRoom: Lookup[] = [
 		{ ...see('look for room', [textEnd], [{ input: [[textEnd]], ahead: range(LONG_OUTPUT_SPACES).map(() => [trailingSpace]), actions: [[0, become('room', textEnd, roomyEnd)]] }]), seesText: true },
-		see('choose room', [output, roomyEnd], [{ input: [[output]], ahead: [[roomyEnd]], actions: [[0, become('long output', output, longOutput)]] }]),
+		see('choose room', [padding.seed, output, roomyEnd], [{ input: [[padding.seed], [output]], ahead: [[roomyEnd]], actions: [[1, become('long output', output, longOutput)], [0, become('long padding', padding.seed, longSeed)]] }]),
 	];
 	const makeRoom = replace('make room', [
 		[roomyEnd, [textEnd]],
@@ -2510,17 +2526,21 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const deepCalls = see('calls in functions', [...everyDefine, ...everyJump, ...functionEnd], functions.map((_, count): Rule => {
 		return { input: [[gathered], ...range(count).flatMap(() => [everyDefine, functionEnd]), everyDefine, everyJump], actions: [[0, deepen]] };
 	}));
+	/** Most programs do not have any of these, and each thing that one could need takes a look at all of its tokens. */
+	const onlyWith = (name: string, users: string[], lookups: Lookup[]): Lookup => see(`needs ${name}`, [end, ...glyphsOf(users)], [{ back: [glyphsOf(users)], input: [[end]], actions: inOrder(lookups) }]);
+	const [usualSlots, otherSlots] = [slots.slice(0, 3), slots.slice(3)];
 	const memory = [
 		addMemory('output', [output]),
 		// larger numbers would have to get past these if they were with the rest of the stack
 		ifNeeded('far stack', stackUsers, [farStack]),
 		addMemory('digits', [...digitPlaces.flatMap(index => [digit(OPERAND!, index, 0), digit(ACC!, index, 0)]), math.rests[0]!, math.digitWall]),
-		...slots.map(slot => digitsNeeded(variables[slot]!, mentions[slot]!)),
+		...usualSlots.map(slot => digitsNeeded(variables[slot]!, mentions[slot]!)),
+		onlyWith('digits of other variables', otherSlots.flatMap(slot => mentions[slot]!), otherSlots.map(slot => digitsNeeded(variables[slot]!, mentions[slot]!))),
 		digitsNeeded(result, stackUsers),
 		digitsNeeded(WAITING!, keeping),
 		ifNeeded('digits of a factor', runnable.filter(name => /\* (?:from|result)|\*!? id\d+|^squared/.test(name)), digitPlaces.map(index => digit(FACTOR, index, 0))),
 		ifNeeded('stack', stackUsers, [cell(result, 'nil'), variableWalls.at(-1)!, stack]),
-		addMemory('state', [isStarting, stateWall]),
+		addMemory('state', [toStart[0]!, stateWall]),
 		...arrays.toReversed().map(index => ifNeeded(ITEMS[index]!, [lasts[index]!, empties[index]!, textLasts[index]!], [arrayMarks[index]!])),
 	];
 	const withoutCells = new Set([...countingTokens, ...nearAt.values().flatMap(({ names: changing }) => changing), ...ends.map(({ name }) => name)]);
@@ -2545,25 +2565,32 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		...waitingEnds.values(),
 		rejected,
 	];
-	const start = see('start fast', [gathered, end, ...unready], [{ input: [[gathered], [end]], actions: [...inOrder(memory, 1), [0, deepCalls], [0, replace('put root', [[gathered, [started, newline, root]]])]] }]);
+	const start = see('start fast', [gathered, end, ...unready], [{ input: [[gathered], [end]], actions: [...inOrder(memory, 1), [0, deepCalls], [0, replace('put root', [[gathered, [started, newline, roots[0]!]]])]] }]);
 
 	const printedStrings = strings.map(name => printedWords.get(name)!);
-	const abandon = become('abandon', started, abandoned);
+	/** Takes the place of the last thing in front of the output, so that the output does not have to look for the start. */
+	const dropped = mark('output to drop');
+	const removing = replace('remove', [newline, line, dropped, ...outputs].map(glyph => [glyph, []]));
+	const abandon = see('abandon', [started, math.digitWall], [{
+		input: [[started], [math.digitWall]],
+		actions: [[1, become('drop', math.digitWall, dropped)], [0, become('abandon', started, abandoned)]],
+	}]);
 	/** Values that did not fit are missing from the output, and then there is less room left than one can need. */
 	const roomLeft = range(OUTPUT_PER_VALUE).map(() => [blank]);
 	const ifRoomLeft = (name: string, seen: number[], ...rules: Rule[]): Lookup => see(name, [started, ...seen, blank, line], [...rules, { input: [[started]], actions: [[0, abandon]] }]);
 	const finish = ifRoomLeft(
 		'finish',
 		printedStrings,
-		{ input: [[started]], ahead: [printedStrings], actions: [[0, ifRoomLeft('finish strings', [], { input: [[started]], ahead: roomLeft, actions: [[0, become('finished', started, finished)]] })]] },
 		{ input: [[started]], ahead: roomLeft, actions: [[0, become('finished without strings', started, finishedWithoutStrings)]] },
+		{ input: [[started]], ahead: [printedStrings], actions: [[0, ifRoomLeft('finish strings', [], { input: [[started]], ahead: roomLeft, actions: [[0, replace('finished', [[started, finished]])]] })]] },
 	);
 	const judge = see('judge', [started, ...states], [
 		{ input: [[started], [isDone]], actions: [[0, finish]] },
 		{ input: [[started]], actions: [[0, abandon]] },
 	]);
-	const removing = replace('remove', [newline, line, ...outputs].map(glyph => [glyph, []]));
-	const dropOutput = see('drop output', [abandoned, line, ...outputs], [{ back: [[abandoned]], input: [[line, ...outputs]], actions: [[0, removing]] }]);
+	const dropOutput = see('drop output', [dropped, math.digitWall, ...outputs], [{ back: [[dropped]], input: [outputs], actions: [[0, removing]] }]);
+	/** This runs when nothing is left between these. Before that, the end of the output is behind all of the room for it. */
+	const dropLine: Lookup = { name: 'drop end of output', rules: [{ input: [[dropped], [line]], actions: [[1, removing], [0, removing]] }] };
 	const dropNewline: Lookup = { name: 'drop newline', rules: [{ back: [[abandoned]], input: [[newline]], actions: [[0, removing]] }] };
 	const original = (name: string): number[] => {
 		const pair = /^pair\d (\d+)$/.exec(name);
@@ -2583,7 +2610,7 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 	const spell = (text: string): number[] => [...text].map(char => characters.get(char)!);
 	const [space] = spell(' ');
 	const cleanUp = replace('put back', [
-		...[...math.registers.flatMap(register => wholeOf(register)), ...math.withDigits.flatMap(register => allDigits(register).flat()), ...stackTops, farEnd, ...siteMarks, ...poppedSites, stateWall, stackWall, ...unusedSizes, ...sizes.flat(), ...arrayWalls, ...idleItems, ...holes, ...spares, idleOperand, idle, idleStack, ...rounds, idleLow, idleHigh, ...states, ...math.rests, math.digitWall, ...variableWalls, blank, root, rejected, gap, yielding].map((glyph): [number, number[]] => [glyph, []]),
+		...[...math.registers.flatMap(register => wholeOf(register)), ...math.withDigits.flatMap(register => allDigits(register).flat()), ...stackTops, farEnd, ...siteMarks, ...poppedSites, stateWall, stackWall, ...unusedSizes, ...sizes.flat(), ...arrayWalls, ...idleItems, ...holes, ...spares, idleOperand, idle, idleStack, ...rounds, idleLow, idleHigh, ...states, ...math.rests, math.digitWall, ...variableWalls, blank, ...roots, rejected, gap, yielding].map((glyph): [number, number[]] => [glyph, []]),
 		...deadPoints.map((glyph, depth): [number, number[]] => [glyph, [pointsOff[depth]!]]),
 		...added.keys().map((name): [number, number[]] => [glyphOf(name), original(name)]),
 		...ends.flatMap(({ name, active, paused }) => [active, paused].map((glyph): [number, number[]] => [glyph, original(name)])),
@@ -2596,6 +2623,7 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 		[minusSign, spell('-')],
 		[onlyNewline, [newline]],
 		[abandoned, [gathered]],
+		[padding.glyph, []],
 	]);
 	const joinLines: Lookup = { name: 'join lines', rules: [
 		{ input: [[newline], [tab]], actions: [[1, become('space', tab, space!)], [0, removing]] },
@@ -2652,11 +2680,17 @@ export function buildFast(surroundings: Surroundings): { lookups: Lookup[]; star
 			...addVariables,
 			...chooseRoom,
 			makeRoom,
-			runAll,
+			see('run fast', [...roots, padding.seed, longSeed], [
+				// with less padding than there is room for output, the distance to some of it would cost more than without any
+				padding.ruleFor(OUTPUT_SIZE),
+				padding.ruleFor(LONG_OUTPUT_SIZE, longSeed),
+				{ input: [roots], actions: inOrder(goOnFrom) },
+			]),
 			judge,
 			dropOutput,
 			dropNewline,
 			cleanUp,
+			dropLine,
 			joinLines,
 		],
 		starts: [started, abandoned],
